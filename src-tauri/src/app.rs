@@ -338,6 +338,36 @@ fn detect_mode(screen: &str) -> Option<&'static str> {
     None
 }
 
+/// Lo que Claude Code cuenta en su pie que tiene en marcha (`⏵⏵ auto mode on · 1 shell · …`):
+/// bash y Monitors en segundo plano, vigilancias de comentarios de Artifacts, subagentes,
+/// workflows, tareas programadas (/loop, cron)… Su registro sólo marca los bash («shell»).
+/// El pie va debajo del borde inferior de la caja de entrada (lo de encima es conversación).
+fn footer_tasks(screen: &str) -> Option<String> {
+    let lines: Vec<&str> = screen.lines().collect();
+    let below = lines.iter().rposition(|l| l.trim_start().starts_with('─'))? + 1;
+    lines[below..].iter().flat_map(|l| l.split('·')).map(str::trim).find(|i| task_pill(i)).map(String::from)
+}
+
+/// ¿Es una de las etiquetas con que Claude Code cuenta sus tareas en el pie? «1 shell»,
+/// «2 monitors», «1 Artifact comment monitor», «3 background agents», «1 background dynamic
+/// workflow», «1 cloud session», «2 MCP tasks», «1 scheduled task», «4 background tasks»,
+/// «1 team», «dreaming», «saving memories»… El pie se recorta con «…» al ancho de la terminal:
+/// entonces basta con el principio de la palabra.
+fn task_pill(item: &str) -> bool {
+    const WORDS: [&str; 8] = ["shell", "monitor", "Artifact", "background", "cloud", "MCP", "scheduled", "team"];
+    const WHOLE: [&str; 4] = ["ultraplan", "dreaming", "auto-mode scan", "saving memories"];
+    let cut = item.ends_with('…');
+    let item = item.trim_end_matches('…').trim_start_matches(|c: char| !c.is_alphanumeric());
+    if WHOLE.iter().any(|w| item.starts_with(w)) {
+        return true;
+    }
+    let Some((n, rest)) = item.split_once(' ') else { return false };
+    let word = rest.split(' ').next().unwrap_or_default();
+    !n.is_empty()
+        && n.chars().all(|c| c.is_ascii_digit())
+        && WORDS.iter().any(|w| word.starts_with(w) || (cut && word.len() >= 2 && w.starts_with(word)))
+}
+
 /// Caracteres visibles de una línea capturada con `-e`, con su atributo: (carácter, atenuado,
 /// invertido). El invertido es el cursor que dibuja la propia TUI.
 fn sgr_chars(line: &str) -> Vec<(char, bool, bool)> {
@@ -3389,17 +3419,43 @@ pub struct MemView {
 
 /// Una sesión ocupa ~1 GB con sus servidores MCP; el doble ya es mucho.
 const HEAVY_BYTES: u64 = 2 << 30;
-/// Tras detener una sesión por falta de memoria, lo que se espera a que se libere antes de
-/// mirar si hace falta detener otra.
+/// Tras detener una sesión por falta de memoria (o no encontrar ninguna que se pueda), lo que
+/// se espera antes de volver a mirar: lo detenido tarda en liberarse.
 const MEMSTOP_PAUSE_MS: u64 = 30_000;
 
 fn gb(b: u64) -> String {
     format!("{:.1}", b as f64 / (1u64 << 30) as f64).replace('.', ",")
 }
 
+/// La parada por falta de memoria, entre una medida y la siguiente.
+#[derive(Default)]
+struct MemStop {
+    /// Antes de esto no se mira si hay que detener otra.
+    pause_until: u64,
+    /// Sesiones que no se han detenido por tener algo en marcha y ya están en el log, mientras
+    /// dura la falta de memoria.
+    told: HashSet<String>,
+}
+
+/// Qué tiene en marcha una sesión en espera, si algo: detenerla lo cortaría. Además de lo que ya
+/// excluye `stoppable` (bash en segundo plano según el registro, subagentes), sus comandos vivos
+/// y lo que cuenta Claude Code en su pie: Monitors, vigilancias de comentarios de Artifacts,
+/// /loop, cron… Si no se ve su pantalla, tampoco se detiene. `commands`: de `mem::commands`.
+fn running_work(core: &Core, v: &SessionView, commands: &HashMap<u32, usize>) -> Option<String> {
+    if let Some(&n) = v.pid.and_then(|p| commands.get(&p)).filter(|&&n| n > 0) {
+        return Some(format!("{n} {} en marcha", if n == 1 { "comando" } else { "comandos" }));
+    }
+    let screen = core.hosts.lock().unwrap().get(&v.key).cloned().and_then(|h| core.tmux.capture(&h));
+    match screen {
+        Some(s) => footer_tasks(&s),
+        None => Some("no se ve su pantalla".into()),
+    }
+}
+
 /// Mide la memoria y se la manda a la interfaz. Si queda poca (y está activado), detiene la
-/// sesión en espera con la actividad más antigua: una cada `MEMSTOP_PAUSE_MS` mientras falte.
-fn mem_tick(app: &AppHandle, core: &Core, pause_until: &mut u64) {
+/// sesión en espera con la actividad más antigua que no tenga nada en marcha: una cada
+/// `MEMSTOP_PAUSE_MS` mientras falte.
+fn mem_tick(app: &AppHandle, core: &Core, st: &mut MemStop) {
     let Some(sys) = mem::system() else { return };
     let views = core.views.lock().unwrap().clone();
     let pids: Vec<u32> = views.iter().filter_map(|v| v.pid).collect();
@@ -3428,17 +3484,31 @@ fn mem_tick(app: &AppHandle, core: &Core, pause_until: &mut u64) {
     };
     let now = now_ms();
     let low = sys.available.saturating_mul(100) < sys.total.saturating_mul(pct);
-    if !on || !low || now < *pause_until {
+    if !on || !low {
+        st.told.clear();
         return;
     }
-    let active = core.active.lock().unwrap().clone();
-    let Some(v) = views.iter().filter(|v| stoppable(v, active.as_deref())).min_by_key(|v| v.last_activity) else {
+    if now < st.pause_until {
         return;
-    };
-    log(&format!("memoria: detener {} ({}), quedan {} GB de {}", v.key, v.title, gb(sys.available), gb(sys.total)));
-    graceful_stop(core, &v.key);
-    *pause_until = now + MEMSTOP_PAUSE_MS;
-    let _ = app.emit("toast", format!("Detenida «{}» para liberar memoria: quedaban {} GB libres", v.title, gb(sys.available)));
+    }
+    st.pause_until = now + MEMSTOP_PAUSE_MS;
+    let active = core.active.lock().unwrap().clone();
+    let mut candidates: Vec<&SessionView> = views.iter().filter(|v| stoppable(v, active.as_deref())).collect();
+    candidates.sort_by_key(|v| v.last_activity);
+    let pids: Vec<u32> = candidates.iter().filter_map(|v| v.pid).collect();
+    let commands = mem::commands(&pids);
+    for v in candidates {
+        if let Some(what) = running_work(core, v, &commands) {
+            if st.told.insert(v.key.clone()) {
+                log(&format!("memoria: no detengo {} ({}): {what}", v.key, v.title));
+            }
+            continue;
+        }
+        log(&format!("memoria: detener {} ({}), quedan {} GB de {}", v.key, v.title, gb(sys.available), gb(sys.total)));
+        graceful_stop(core, &v.key);
+        let _ = app.emit("toast", format!("Detenida «{}» para liberar memoria: quedaban {} GB libres", v.title, gb(sys.available)));
+        return;
+    }
 }
 
 pub fn spawn_poller(app: AppHandle, core: Shared) {
@@ -3446,7 +3516,7 @@ pub fn spawn_poller(app: AppHandle, core: Shared) {
         let mut tick: u64 = 0;
         let mut notifier = crate::notify::Notifier::default();
         let mut idle_since = HashMap::new();
-        let mut memstop_pause = 0;
+        let mut memstop = MemStop::default();
         loop {
             poll_transcript(&app, &core, tick);
             if tick.is_multiple_of(3) {
@@ -3467,7 +3537,7 @@ pub fn spawn_poller(app: AppHandle, core: Shared) {
                 autostop(&core);
             }
             if tick % 12 == 6 {
-                mem_tick(&app, &core, &mut memstop_pause);
+                mem_tick(&app, &core, &mut memstop);
             }
             tick = tick.wrapping_add(1);
             std::thread::sleep(Duration::from_millis(400));
@@ -3569,6 +3639,29 @@ mod tests {
         assert_eq!(detect_mode("⏸ plan mode on (shift+tab to cycle)"), Some("plan"));
         assert_eq!(detect_mode("⏵⏵ bypass permissions on (shift+tab to cycle)"), Some("bypassPermissions"));
         assert_eq!(detect_mode("nada"), None);
+    }
+
+    #[test]
+    fn tasks_from_footer() {
+        use super::footer_tasks;
+        let rule = "─".repeat(62);
+        let screen = |footer: &str| {
+            format!(
+                "● Lanzo la descarga; 1 shell y 2 monitors en la conversación no cuentan.\n\n{rule}\n❯ \n{rule}\n  ~/proyecto (main) Opus 5.5 | ctx: 278K (28%) ▂ | 5h █  …\n  {footer}\n\n"
+            )
+        };
+        let t = |f: &str| footer_tasks(&screen(f));
+        assert_eq!(t("⏵⏵ auto mode on · 1 shell · esc to interrupt · 1 feedback…").as_deref(), Some("1 shell"));
+        assert_eq!(t("⏵⏵ auto mode on · 2 Artifact comment monitors").as_deref(), Some("2 Artifact comment monitors"));
+        assert_eq!(t("⏵⏵ bypass permissions on · 2 Artifact comm…").as_deref(), Some("2 Artifact comm…"));
+        assert_eq!(t("⏸ manual mode on · 1 scheduled task").as_deref(), Some("1 scheduled task"));
+        assert_eq!(t("⏵⏵ auto mode on · ◇ 1 cloud session").as_deref(), Some("◇ 1 cloud session"));
+        assert_eq!(t("⏵⏵ auto mode on · 3 background agents").as_deref(), Some("3 background agents"));
+        assert_eq!(t("⏵⏵ auto mode on · saving memories").as_deref(), Some("saving memories"));
+        assert_eq!(t("⏵⏵ auto mode on (shift+tab to cycle)"), None);
+        assert_eq!(t("⏵⏵ auto mode on · esc to interrupt · 1 feedback…"), None);
+        assert_eq!(t("⏵⏵ auto mode on · 2 s…"), None);
+        assert_eq!(footer_tasks("sin caja de entrada · 1 shell"), None);
     }
 
     #[test]

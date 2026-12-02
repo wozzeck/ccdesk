@@ -19,7 +19,9 @@ Cliente de escritorio ligero (Tauri v2 + Svelte) para trabajar con varias sesion
   sesión en el panel izquierdo.
 - Panel lateral: orden por recencia, **arrastrar para reordenar**, **fijar** arriba,
   renombrar, detener/reanudar (`claude --resume`) y **auto-detención** por inactividad o por
-  falta de RAM (con menos del 15 % libre, la inactiva más antigua; ajustable).
+  falta de RAM (con menos del 15 % libre, la inactiva más antigua sin nada en marcha:
+  bash o Monitor en segundo plano, subagentes, vigilancias de comentarios de Artifacts,
+  /loop o cron; ajustable).
 - Avisos: spinner (trabajando), `!` (requiere atención), punto azul (respuesta sin leer) y un
   icono de memoria en las sesiones que ocupan más de 2 GB con sus procesos.
 - Barra inferior: modelo, effort, contexto, coste, cuotas 5h/7d y RAM en uso.

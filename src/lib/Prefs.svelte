@@ -161,7 +161,8 @@
           <p class="hint">
             Por falta de memoria se detiene una cada 30 s, la que lleva más tiempo sin actividad, hasta que
             vuelve a haber RAM libre. Nunca se detiene la sesión abierta, las marcadas «∞» ni las que
-            trabajan, preguntan o tienen algo corriendo. Una detenida se reanuda con ▶.
+            trabajan, preguntan o tienen algo en marcha (bash o Monitor en segundo plano, subagentes,
+            vigilancias de comentarios de Artifacts, /loop o cron). Una detenida se reanuda con ▶.
           </p>
         </section>
       </div>
