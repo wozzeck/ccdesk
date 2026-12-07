@@ -150,6 +150,7 @@
       for (const k of s.unread ?? []) unread[k] = true; // lo que quedó sin leer la última vez
       sidebarWidth = s.settings.sidebarWidth || 290;
       notesOpen = s.settings.notesOpen ?? true;
+      ui.toolsOpen = s.settings.toolsOpen ?? true;
       zoom = s.settings.zoom || 1;
     }
     const a = s.sessions.find((x) => x.key === activeKey);
@@ -466,6 +467,12 @@
     saveSettings({ notesOpen });
   }
 
+  /** Herramientas del turno desplegadas como en la consola, o sólo lo que está en marcha. */
+  function toggleTools() {
+    ui.toolsOpen = !ui.toolsOpen;
+    saveSettings({ toolsOpen: ui.toolsOpen });
+  }
+
   /** Lo escrito en la caja pasa a un to-do de la sesión abierta. */
   async function stash(text: string) {
     if (!active) return;
@@ -599,6 +606,16 @@
           {/key}
           <span class="path" title={active.cwd}>{shortPath(active.cwd, snap.home)}</span>
         </div>
+        <button
+          class="hbtn"
+          class:on={ui.toolsOpen}
+          title={ui.toolsOpen
+            ? 'Herramientas: todo desplegado mientras Claude trabaja'
+            : 'Herramientas: sólo lo que está en marcha'}
+          aria-label="Desplegar herramientas"
+          aria-pressed={ui.toolsOpen}
+          onclick={toggleTools}><Icon name="unfold" /></button
+        >
         {#if active.managed && active.status !== 'stopped'}
           <button
             class="hbtn"

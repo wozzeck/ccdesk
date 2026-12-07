@@ -87,6 +87,8 @@ export interface Settings {
   sidebarWidth: number;
   tmuxSession: string;
   notesOpen: boolean;
+  /** Herramientas del turno en curso desplegadas (si no, sólo lo que está en marcha). */
+  toolsOpen: boolean;
   allowYolo: boolean;
   theme: 'system' | 'light' | 'dark' | 'sepia';
   zoom: number;

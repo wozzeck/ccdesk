@@ -19,6 +19,9 @@ pub struct Settings {
     pub tmux_session: String,
     /// Panel derecho de to-dos visible.
     pub notes_open: bool,
+    /// Herramientas del turno en curso desplegadas, como en la consola (interruptor de la cabecera).
+    /// Si no, sólo se despliega lo que está en marcha y cada llamada se pliega al terminar.
+    pub tools_open: bool,
     /// Modo YOLO: las sesiones arrancan con `--allow-dangerously-skip-permissions` y el modo
     /// bypass aparece en el desplegable.
     pub allow_yolo: bool,
@@ -50,6 +53,7 @@ impl Default for Settings {
             sidebar_width: 290,
             tmux_session: crate::tmux::DEFAULT_SESSION.to_string(),
             notes_open: true,
+            tools_open: true,
             allow_yolo: true,
             theme: "system".into(),
             zoom: 1.0,

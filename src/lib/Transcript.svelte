@@ -338,7 +338,9 @@
     }
   });
 
-  // ── herramientas: desplegadas mientras dura el turno (como en la consola), plegadas al acabar ──
+  // ── herramientas: desplegadas mientras dura el turno (como en la consola), plegadas al acabar.
+  //    Con el interruptor de la cabecera apagado (`ui.toolsOpen`) sólo se ve abierto el último grupo
+  //    del turno, con cada llamada en su línea salvo las que están en marcha. ──
   /** Primer item del turno en curso: lo último que lo abrió (tu mensaje, lo que sale de la cola, como
    *  el aviso de un subagente que termina, o un comando). Sin ninguno a la vista, el turno empezó
    *  antes de lo cargado. */
@@ -349,30 +351,44 @@
     }
     return startIndex - 1;
   });
+  /** Última fila de herramientas: con el interruptor apagado, la del turno que se ve abierta. */
+  const lastTools = $derived.by(() => {
+    for (let k = rows.length - 1; k >= 0; k--) if (rows[k].t === 'tools') return rows[k].i;
+    return -1;
+  });
   /** Grupos que has abierto o cerrado tú (por el id de su primera llamada): mandan sobre lo
    *  automático. Por id y no por posición: el componente sigue al cambiar de sesión. */
   const manual = new SvelteMap<string, boolean>();
-  const groupOpen = (id: string, i: number) => manual.get(id) ?? (working && i > turnStart);
+  /** Grupos que siguen como estaban al acabar el turno porque los estabas leyendo. */
+  const leftOpen = new SvelteSet<string>();
+  /** Se abre solo si es del turno en curso; con el interruptor apagado, además, el último del turno
+   *  o uno con algo en marcha. */
+  const autoOpen = (i: number, running: boolean) => i > turnStart && (ui.toolsOpen || running || i === lastTools);
+  const groupOpen = (id: string, i: number, running: boolean) =>
+    manual.get(id) ?? (leftOpen.has(id) || (working && autoOpen(i, running)));
   /** Llamadas desplegadas del todo: entrada y salida completas. */
   const full = new SvelteSet<string>();
-  /** `data-toggle`: «g:<id>» un grupo (con la posición de su fila), «t:<id>» una llamada. */
-  function toggle(key: string, i: number) {
+  /** Lo que hizo la llamada, debajo de su línea: con el interruptor encendido, siempre; apagado,
+   *  mientras está en marcha, en un grupo que has abierto tú o si la has abierto entera. */
+  const bodyOpen = (t: { item: ToolItem; result?: ResultItem }, gid: string) =>
+    ui.toolsOpen || full.has(t.item.id) || manual.get(gid) === true || (working && !t.result);
+  /** `data-toggle`: «g:<id>» un grupo (abierto o no, como se ve), «t:<id>» una llamada. */
+  function toggle(key: string, open: boolean) {
     const id = key.slice(2);
-    if (key.startsWith('g:')) manual.set(id, !groupOpen(id, i));
+    if (key.startsWith('g:')) manual.set(id, !open);
     else if (full.has(id)) full.delete(id);
     else full.add(id);
   }
-  // Al acabar el turno, si estás leyendo más arriba, lo del turno se queda abierto como si lo
-  // hubieras abierto tú. Antes de pintar: así no llega a plegarse y volver a abrirse.
+  // Al acabar el turno, si estás leyendo más arriba, lo que estaba abierto se queda como estaba.
+  // Antes de pintar: así no llega a plegarse y volver a abrirse.
   let wasWorking = untrack(() => working);
   $effect.pre(() => {
     const w = working;
     if (wasWorking && !w && following && !following())
       untrack(() => {
-        for (const r of rows) {
-          const id = r.t === 'tools' ? r.tools[0].item.id : '';
-          if (id && r.i > turnStart && !manual.has(id)) manual.set(id, true);
-        }
+        for (const r of rows)
+          if (r.t === 'tools' && !manual.has(r.tools[0].item.id) && autoOpen(r.i, r.tools.some((t) => !t.result)))
+            leftOpen.add(r.tools[0].item.id);
       });
     wasWorking = w;
   });
@@ -542,7 +558,7 @@
     }
     const tg = t.closest<HTMLElement>('[data-toggle]');
     if (tg) {
-      toggle(tg.dataset.toggle!, Number(tg.closest<HTMLElement>('.tools')?.dataset.i));
+      toggle(tg.dataset.toggle!, !!tg.closest('.tools')?.classList.contains('open'));
       return;
     }
     const btn = t.closest('[data-act]') as HTMLElement | null;
@@ -584,10 +600,10 @@
     >{#if d.add}<span class="d-add">+{d.add}</span>{/if}{#if d.del}<span class="d-del">−{d.del}</span>{/if}</span
   >{/snippet}
 
-<!-- Una llamada a una herramienta, como en la consola: su línea (al pulsarla, la llamada entera) y
-     debajo lo que hizo: el comando, la salida (en directo mientras corre), el resumen de una línea y
-     los diffs. Sin desplegar, las salidas y los diffs largos se recortan. -->
-{#snippet tool(t: { item: ToolItem; result?: ResultItem })}
+<!-- Una llamada a una herramienta, como en la consola: su línea (al pulsarla, la llamada entera) y,
+     si `body`, debajo lo que hizo: el comando, la salida (en directo mientras corre), el resumen de
+     una línea y los diffs. Sin desplegar, las salidas y los diffs largos se recortan. -->
+{#snippet tool(t: { item: ToolItem; result?: ResultItem }, body: boolean)}
   {@const r = t.result}
   {@const id = t.item.id}
   {@const whole = full.has(id)}
@@ -609,7 +625,7 @@
           />{:else}…{/if}</span
       >
     </div>
-    <div class="tbody">
+    {#if body}<div class="tbody">
       {#if bash && t.item.input}
         {#if whole}<pre class="tin">{t.item.input}</pre>
         {:else if !sameCommand(t.item.summary, t.item.input)}<div class="tcmd">$ {firstLine(t.item.input)}</div>{/if}
@@ -660,7 +676,7 @@
           {/if}
         {/if}
       {/if}
-    </div>
+    </div>{/if}
   </div>
 {/snippet}
 
@@ -712,12 +728,12 @@
       </div>
     {:else if row.t === 'tools'}
       {@const gid = row.tools[0].item.id}
-      {@const open = groupOpen(gid, row.i)}
       {@const running = row.tools.some((t) => !t.result)}
+      {@const open = groupOpen(gid, row.i, running)}
       {@const failed = row.tools.some((t) => t.result?.isError)}
       {@const lastTool = row.tools[row.tools.length - 1].item}
       {@const gd = diffDelta(row.tools.flatMap((t) => t.result?.diffs ?? []))}
-      <div class="tools" class:open data-i={row.i}>
+      <div class="tools" class:open>
         <div class="tools-head" data-toggle="g:{gid}" title={open ? 'Plegar' : 'Desplegar'}>
           <span class="tool-ic"
             >{#if running && busy}<Spinner size={12} />{:else}{failed ? '✗' : '⚙'}{/if}</span
@@ -732,7 +748,7 @@
         </div>
         {#if open}
           <div class="tool-list">
-            {#each row.tools as t (t.item.id)}{@render tool(t)}{/each}
+            {#each row.tools as t (t.item.id)}{@render tool(t, bodyOpen(t, gid))}{/each}
           </div>
         {/if}
       </div>
