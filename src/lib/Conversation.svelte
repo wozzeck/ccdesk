@@ -71,9 +71,28 @@
   }
 
   // Si estaba abajo del todo, seguir abajo cuando cambie el alto (p. ej. al abrirse la terminal).
+  // Sólo se suelta si la vista sube: el evento de scroll llega un fotograma después de moverla, y si
+  // entretanto ha crecido lo de abajo (la salida en directo de un comando, una herramienta que se
+  // despliega) ya no está abajo del todo, pero no por haber subido.
   let stuck = true;
+  let lastTop = 0;
   function onScroll() {
-    if (!gliding) stuck = atBottom();
+    if (gliding) return;
+    const top = scroller.scrollTop;
+    if (atBottom()) stuck = true;
+    else if (top < lastTop - 1) stuck = false;
+    lastTop = top;
+  }
+  // Desplegar o plegar algo con un clic lo deja donde está: la vista no se va al final aunque lo
+  // estuviera. Sigue pegada si el final sigue a la vista; si no, en cuanto bajes hasta él.
+  function onToggle(e: MouseEvent) {
+    if (!(e.target as Element | null)?.closest?.('[data-toggle], summary')) return;
+    stopGlide();
+    stuck = false;
+    requestAnimationFrame(() => {
+      if (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 2) stuck = true;
+      lastTop = scroller.scrollTop;
+    });
   }
 
   // Lo nuevo entra deslizándose: si la vista estaba abajo, se acerca al final con una curva
@@ -279,6 +298,7 @@
     class="conv"
     bind:this={scroller}
     onscroll={onScroll}
+    onclickcapture={onToggle}
     onwheel={userScroll}
     onmousedown={userScroll}
     onkeydown={userScroll}
@@ -303,6 +323,9 @@
         queueSince={session.status === 'stopped' ? Infinity : (session.procStartedAt ?? 0)}
         sessionKey={session.key}
         cwd={session.cwd}
+        working={session.status === 'busy' || session.status === 'waiting' || session.status === 'blocked'}
+        liveKey={session.key}
+        following={() => stuck}
         {onToast}
         onOpenAgent={showAgent}
       />
@@ -334,6 +357,8 @@
       toolUseId={viewer.id}
       title={viewer.title}
       live={session.status !== 'stopped'}
+      running={session.agents.some((a) => a.toolUseId === viewer?.id)}
+      liveKey={session.key}
       bind:collapsed={viewerCollapsed}
       onClose={() => (viewer = null)}
       {onToast}

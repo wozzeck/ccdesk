@@ -162,6 +162,33 @@ export interface Snapshot {
   home: string;
 }
 
+/** Un trozo de diff: dónde empieza antes y después del cambio, y sus líneas con su marca delante
+ *  (« » igual, «-» quitada, «+» añadida). */
+export interface Hunk {
+  oldStart: number;
+  newStart: number;
+  lines: string[];
+}
+
+/** Lo que una herramienta cambió en un fichero. `added`/`removed` cuentan todas las líneas;
+ *  `omitted`, las que no llegan por largas. */
+export interface FileDiff {
+  path: string;
+  created?: boolean;
+  deleted?: boolean;
+  added: number;
+  removed: number;
+  hunks: Hunk[];
+  omitted?: number;
+}
+
+/** Lo último que ha escrito el comando de una llamada a Bash en marcha y cuántas líneas lleva. */
+export interface LiveOut {
+  id: string;
+  tail: string;
+  lines: number;
+}
+
 export type Item =
   | { kind: 'user'; ts: string; text: string; midTurn: boolean; images?: ImgRef[] }
   | { kind: 'command'; ts: string; name: string; args: string }
@@ -204,7 +231,20 @@ export type Item =
       tokens: number | null;
       toolUses: number | null;
     }
-  | { kind: 'toolResult'; ts: string; toolUseId: string; text: string; isError: boolean; images?: ImgRef[] }
+  | {
+      kind: 'toolResult';
+      ts: string;
+      toolUseId: string;
+      text: string;
+      isError: boolean;
+      images?: ImgRef[];
+      /** Lo que cambió en los ficheros (Edit, Write o un comando que los toca). */
+      diffs?: FileDiff[];
+      /** Lo que la consola resume en una línea bajo la llamada («Leídas 120 líneas»…). */
+      brief?: string;
+      /** `text` no dice más que `brief` o `diffs`: sólo se enseña al desplegar la llamada. */
+      quiet?: boolean;
+    }
   | { kind: 'notice'; ts: string; text: string }
   | { kind: 'summary'; ts: string; text: string }
   | { kind: 'queueAdd'; ts: string; text: string; system: boolean }
@@ -311,6 +351,9 @@ export const api = {
   agentActivity: (toolUseId: string) =>
     invoke<AgentActivity | null>('agent_activity', { toolUseId }),
   agentTranscript: (toolUseId: string) => invoke<Item[]>('agent_transcript', { toolUseId }),
+  /** Salida en directo de estas llamadas a Bash sin resultado de la sesión `key`. */
+  liveOutput: (key: string, reqs: { id: string; command: string; ts: number }[]) =>
+    invoke<LiveOut[]>('live_output', { key, reqs }),
   notesGet: (key: string) => invoke<Note[]>('notes_get', { key }),
   notesSave: (key: string, notes: Note[]) => invoke<void>('notes_save', { key, notes }),
   promptHistory: (cwd: string, limit = 300) =>

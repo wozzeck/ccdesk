@@ -125,6 +125,63 @@ pub fn commands(roots: &[u32]) -> HashMap<u32, usize> {
     })
 }
 
+/// El comando que ejecuta un proceso de Claude Code: va en el script de `bash -c` (tercer
+/// argumento) como `… && eval '<comando>' && pwd -P >| /tmp/claude-…-cwd` (desde la 2.1.339,
+/// `… && eval '<comando>' < /dev/null && pwd -P >| …`), con sus comillas simples escritas `'"'"'`.
+/// Lo de delante (la instantánea de la shell, los arreglos de entorno) no tiene ningún
+/// ` && eval '`: el primero es el del comando. Lo cierra la última comilla antes del último
+/// ` && pwd -P`, que es el de Claude Code aunque el comando también lo lleve.
+fn eval_command(cmdline: &str) -> Option<String> {
+    let script = cmdline.split('\0').nth(2)?;
+    let a = script.find(" && eval '")? + " && eval '".len();
+    let tail = script.rfind(" && pwd -P").unwrap_or(script.len());
+    let b = script[..tail].rfind('\'').filter(|&b| b >= a)?;
+    Some(script[a..b].replace("'\"'\"'", "'"))
+}
+
+/// Un comando de Claude Code en marcha (de la conversación o de un subagente).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Running {
+    pub command: String,
+    /// Adónde va su salida: Claude Code la escribe en `…/<sesión>/tasks/<id>.output` mientras
+    /// corre (y lo borra al terminar, salvo en segundo plano).
+    pub output: std::path::PathBuf,
+    /// Cuándo se creó ese fichero (ms).
+    pub since: u64,
+}
+
+/// Comandos de Claude Code en marcha debajo de `root`, uno por fichero de salida (los subprocesos
+/// de una tubería comparten el suyo).
+pub fn running(root: u32) -> Vec<Running> {
+    let procs = procs();
+    let mut kids: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (&pid, &(ppid, _)) in &procs {
+        kids.entry(ppid).or_default().push(pid);
+    }
+    let mut out: Vec<Running> = Vec::new();
+    let mut stack = kids.get(&root).cloned().unwrap_or_default();
+    while let Some(p) = stack.pop() {
+        stack.extend(kids.get(&p).into_iter().flatten().copied());
+        let Ok(c) = std::fs::read(format!("/proc/{p}/cmdline")) else { continue };
+        let c = String::from_utf8_lossy(&c);
+        if !is_command(&c) {
+            continue;
+        }
+        let Some(command) = eval_command(&c) else { continue };
+        let Ok(output) = std::fs::read_link(format!("/proc/{p}/fd/1")) else { continue };
+        if output.extension().is_none_or(|e| e != "output") || out.iter().any(|r| r.output == output) {
+            continue;
+        }
+        let since = std::fs::metadata(&output)
+            .and_then(|m| m.created().or_else(|_| m.modified()))
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis() as u64);
+        out.push(Running { command, output, since });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,5 +222,21 @@ mod tests {
             "/bin/bash\0-c\0source /home/u/.claude/shell-snapshots/snapshot-bash-1796230556913-7gs9r5.sh 2>/dev/null || true && eval 'python3 x.py'"
         ));
         assert!(!is_command("node\0/home/u/.local/share/algo-mcp/node_modules/.bin/algo-mcp\0stdio"));
+    }
+
+    #[test]
+    fn command_of_process() {
+        // Como lo lanza Claude Code 2.1: instantánea, arreglos de entorno (con su `'eval'` entre
+        // comillas) y el comando, con sus comillas simples escapadas.
+        let c = "/bin/bash\0-c\0source /home/u/.claude/shell-snapshots/snapshot-bash-1-x.sh 2>/dev/null || true && { 'eval' 'case x in *) ;; esac' 2>/dev/null || :; } && eval 'echo \"a '\"'\"'b'\"'\"'\" && git log' && pwd -P >| /tmp/claude-1-cwd";
+        assert_eq!(eval_command(c).as_deref(), Some("echo \"a 'b'\" && git log"));
+        // Un comando que a su vez hace `eval '…'`.
+        let c = "/bin/bash\0-c\0source /s/shell-snapshots/snapshot-bash-1.sh && eval 'x && eval '\"'\"'y'\"'\"'' && pwd -P >| /tmp/c";
+        assert_eq!(eval_command(c).as_deref(), Some("x && eval 'y'"));
+        // 2.1.339: script en varias líneas, más arreglos delante y `< /dev/null` detrás. El comando
+        // lleva el mismo `' && pwd -P` con que termina el script.
+        let c = "/bin/bash\0-c\0source /home/u/.claude/shell-snapshots/snapshot-bash-1-x.sh 2>/dev/null || true && export X='y'\n: && \\builtin shopt -u extglob 2>/dev/null || true && { 'eval' 'case x in *) ;; esac' 2>/dev/null || :; } && eval 'grep -c \"'\"'\"' && pwd -P\" f\nls' < /dev/null && pwd -P >| /tmp/claude-75f4-cwd\0";
+        assert_eq!(eval_command(c).as_deref(), Some("grep -c \"' && pwd -P\" f\nls"));
+        assert_eq!(eval_command("/bin/bash\0-c\0ls"), None);
     }
 }

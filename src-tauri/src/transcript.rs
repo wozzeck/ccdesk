@@ -9,6 +9,43 @@ use crate::paths;
 
 const MAX_OUTPUT: usize = 8000;
 const MAX_INPUT: usize = 4000;
+/// Líneas de diff que viajan, como mucho, por resultado (las demás sólo se cuentan).
+const MAX_DIFF_LINES: usize = 400;
+/// Ancho máximo de una línea de diff (las de un fichero minificado son enormes).
+const MAX_DIFF_LINE: usize = 400;
+
+/// Un trozo de diff: dónde empieza antes y después del cambio, y sus líneas con su marca delante
+/// (« » igual, «-» quitada, «+» añadida).
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Hunk {
+    pub old_start: u64,
+    pub new_start: u64,
+    pub lines: Vec<String>,
+}
+
+/// Lo que una herramienta cambió en un fichero, como lo pinta la consola.
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FileDiff {
+    pub path: String,
+    /// Fichero nuevo (va entero, como añadido) o borrado.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub created: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub deleted: bool,
+    /// Líneas añadidas y quitadas, contadas todas (también las que no viajan).
+    pub added: usize,
+    pub removed: usize,
+    pub hunks: Vec<Hunk>,
+    /// Las que no viajan por pasar de `MAX_DIFF_LINES`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub omitted: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
 
 /// Completa en las imágenes de los items de una línea su fichero y su byte de inicio.
 fn locate_images(items: &mut [Item], path: &str, offset: u64) {
@@ -144,6 +181,16 @@ pub enum Item {
         /// Imágenes del resultado (p. ej. `Read` de una foto): se cargan aparte, al verse.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImgRef>,
+        /// Lo que cambió en los ficheros: Edit y Write, o un comando que los toca.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        diffs: Vec<FileDiff>,
+        /// Lo que la consola resume en una línea bajo la llamada («Leídas 120 líneas»…).
+        #[serde(skip_serializing_if = "String::is_empty")]
+        brief: String,
+        /// `text` no dice más que `brief` o `diffs` («The file … has been updated»): sólo se
+        /// enseña al desplegar la llamada.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        quiet: bool,
     },
     Notice { ts: String, text: String },
     /// Resumen que Claude Code escribe al compactar (va como mensaje de usuario, pero no lo es).
@@ -530,6 +577,10 @@ fn parse_user_body(v: &Value, ts: String) -> Vec<Item> {
     // Las imágenes se numeran en el mismo orden que las recorre `line_images`.
     let mut img_n = 0;
     let mut user_imgs = Vec::new();
+    // `toolUseResult` (lo que la herramienta devolvió, con más detalle que el texto para el modelo)
+    // es de la línea entera: sólo vale si trae un único resultado.
+    let results = content.as_array().into_iter().flatten().filter(|b| b["type"] == "tool_result").count();
+    let detail = if results == 1 { &v["toolUseResult"] } else { &Value::Null };
     for b in content.as_array().into_iter().flatten() {
         match b["type"].as_str() {
             Some("text") => {
@@ -552,12 +603,17 @@ fn parse_user_body(v: &Value, ts: String) -> Vec<Item> {
                         img_n += 1;
                     }
                 }
+                let diffs = diffs_of(detail);
+                let (brief, quiet) = brief_of(detail);
                 out.push(Item::ToolResult {
                     ts: ts.clone(),
                     tool_use_id: b["tool_use_id"].as_str().unwrap_or("").to_string(),
                     text: trunc(&strip_ansi(&result_text(&b["content"])), MAX_OUTPUT),
                     is_error: b["is_error"].as_bool().unwrap_or(false),
                     images,
+                    diffs,
+                    brief,
+                    quiet,
                 })
             }
             _ => {}
@@ -592,6 +648,208 @@ fn result_text(c: &Value) -> String {
                 .join("\n")
         })
         .unwrap_or_default()
+}
+
+/// Diffs de un resultado (`toolUseResult`): el de Edit o Write (`structuredPatch`; si crea el
+/// fichero, entero y como añadido) y los de los ficheros que ha tocado un comando (`bashEditDiff`).
+fn diffs_of(r: &Value) -> Vec<FileDiff> {
+    let mut budget = MAX_DIFF_LINES;
+    let mut out = Vec::new();
+    let path = r["filePath"].as_str().unwrap_or("");
+    match r["structuredPatch"].as_array() {
+        Some(p) if !p.is_empty() => out.push(file_diff(path, p, &mut budget)),
+        _ if r["type"] == "create" => {
+            if let Some(c) = r["content"].as_str() {
+                out.push(created_diff(path, c, &mut budget));
+            }
+        }
+        _ => {}
+    }
+    for f in r["bashEditDiff"]["files"].as_array().into_iter().flatten() {
+        let hunks = f["hunks"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let mut d = file_diff(f["filePath"].as_str().unwrap_or(""), hunks, &mut budget);
+        d.created = f["created"] == true;
+        d.deleted = f["deleted"] == true;
+        out.push(d);
+    }
+    out
+}
+
+fn file_diff(path: &str, hunks: &[Value], budget: &mut usize) -> FileDiff {
+    let mut d = FileDiff { path: path.to_string(), ..Default::default() };
+    for h in hunks {
+        let mut lines = Vec::new();
+        for l in h["lines"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            match l.as_bytes().first() {
+                Some(b'+') => d.added += 1,
+                Some(b'-') => d.removed += 1,
+                _ => {}
+            }
+            if *budget == 0 {
+                d.omitted += 1;
+                continue;
+            }
+            *budget -= 1;
+            lines.push(trunc_line(l, MAX_DIFF_LINE));
+        }
+        if !lines.is_empty() {
+            let at = |k: &str| h[k].as_u64().unwrap_or(0);
+            d.hunks.push(Hunk { old_start: at("oldStart"), new_start: at("newStart"), lines });
+        }
+    }
+    d
+}
+
+fn created_diff(path: &str, content: &str, budget: &mut usize) -> FileDiff {
+    let mut d = FileDiff { path: path.to_string(), created: true, ..Default::default() };
+    let mut lines = Vec::new();
+    for l in content.lines() {
+        d.added += 1;
+        if *budget == 0 {
+            d.omitted += 1;
+            continue;
+        }
+        *budget -= 1;
+        lines.push(trunc_line(&format!("+{l}"), MAX_DIFF_LINE));
+    }
+    if !lines.is_empty() {
+        d.hunks.push(Hunk { old_start: 0, new_start: 1, lines });
+    }
+    d
+}
+
+fn count(n: u64, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// «12,3 KB».
+fn size(b: u64) -> String {
+    if b < 1024 {
+        return format!("{b} B");
+    }
+    let (v, unit) = if b < 1 << 20 { (b as f64 / 1024.0, "KB") } else { (b as f64 / f64::from(1 << 20), "MB") };
+    format!("{v:.1} {unit}").replace('.', ",")
+}
+
+/// «5,2 s», «12 s», «3 min».
+fn seconds(s: f64) -> String {
+    if s < 10.0 {
+        format!("{s:.1} s").replace('.', ",")
+    } else if s < 120.0 {
+        format!("{} s", s.round())
+    } else {
+        format!("{} min", (s / 60.0).round())
+    }
+}
+
+/// Nombres de los ficheros (sin carpeta), tres como mucho.
+fn file_names(paths: &[&str]) -> String {
+    let names: Vec<&str> = paths.iter().map(|p| p.rsplit('/').next().unwrap_or(p)).collect();
+    if names.len() <= 3 {
+        names.join(", ")
+    } else {
+        format!("{} y {} más", names[..3].join(", "), names.len() - 3)
+    }
+}
+
+/// Lo que la consola pone en una línea bajo la llamada, en castellano, y si el texto del resultado
+/// no añade nada a eso o al diff (`quiet`: se enseña sólo al desplegar la llamada).
+fn brief_of(r: &Value) -> (String, bool) {
+    let num = |k: &str| r[k].as_u64().unwrap_or(0);
+    // Edit y Write: lo dice el diff.
+    if let Some(p) = r["structuredPatch"].as_array() {
+        let same = p.is_empty() && r["type"] != "create";
+        return (if same { "Sin cambios".into() } else { String::new() }, true);
+    }
+    // Read
+    let file = &r["file"];
+    if file.is_object() {
+        match r["type"].as_str() {
+            Some("text") => {
+                let n = file["numLines"].as_u64().unwrap_or(0);
+                let total = file["totalLines"].as_u64().unwrap_or(n);
+                let start = file["startLine"].as_u64().unwrap_or(1).max(1);
+                let s = if n >= total {
+                    if n == 1 { "Leída 1 línea".into() } else { format!("Leídas {n} líneas") }
+                } else {
+                    format!("Líneas {start}–{} de {total}", start + n.max(1) - 1)
+                };
+                return (s, true);
+            }
+            Some("image") => return ("Imagen".into(), true),
+            Some("pdf") => return ("PDF".into(), true),
+            Some("notebook") => return ("Cuaderno".into(), true),
+            _ => {}
+        }
+    }
+    // Grep y Glob
+    if let Some(mode) = r["mode"].as_str() {
+        let s = match mode {
+            "content" => count(num("numLines"), "línea", "líneas"),
+            "count" => format!(
+                "{} en {}",
+                count(num("numMatches"), "coincidencia", "coincidencias"),
+                count(num("numFiles"), "fichero", "ficheros")
+            ),
+            _ => count(num("numFiles"), "fichero", "ficheros"),
+        };
+        return (s, true);
+    }
+    if r["filenames"].is_array() && r["numFiles"].is_u64() {
+        let mut s = count(num("numFiles"), "fichero", "ficheros");
+        if r["truncated"] == true {
+            s.push_str(" (lista recortada)");
+        }
+        return (s, true);
+    }
+    // WebFetch
+    if r["bytes"].is_u64() && r["code"].is_u64() {
+        let code = format!("{} {}", num("code"), r["codeText"].as_str().unwrap_or(""));
+        return (format!("Recibidos {} ({})", size(num("bytes")), code.trim()), true);
+    }
+    // WebSearch
+    if let (Some(n), Some(secs)) = (r["searchCount"].as_u64(), r["durationSeconds"].as_f64()) {
+        return (format!("{} en {}", count(n, "búsqueda", "búsquedas"), seconds(secs)), true);
+    }
+    // ToolSearch: las herramientas que carga (su texto son sus esquemas).
+    if let (Some(m), true) = (r["matches"].as_array(), r["query"].is_string()) {
+        let names: Vec<&str> =
+            m.iter().filter_map(Value::as_str).map(|n| n.rsplit("__").next().unwrap_or(n)).collect();
+        let s = if names.is_empty() { "Ninguna herramienta".into() } else { format!("Cargadas: {}", names.join(", ")) };
+        return (s, true);
+    }
+    // Monitor
+    if r["taskId"].is_string() && r["timeoutMs"].is_u64() && r["persistent"].is_boolean() {
+        return ("Vigilando en segundo plano".into(), true);
+    }
+    // Bash
+    if r["stdout"].is_string() {
+        let mut parts = Vec::new();
+        let mut quiet = false;
+        if r["backgroundTaskId"].is_string() {
+            // Su texto es el aviso de Claude Code con el id y el fichero de salida.
+            quiet = r["stdout"].as_str().is_some_and(|s| s.trim().is_empty());
+            parts.push(match r["timedOutAfterMs"].as_u64() {
+                Some(ms) => format!("En segundo plano: tardaba más de {}", seconds(ms as f64 / 1000.0)),
+                None => "En segundo plano".into(),
+            });
+        }
+        if r["interrupted"] == true {
+            parts.push("Interrumpido".into());
+        }
+        let e = &r["bashEditDiff"];
+        let changed: Vec<&str> = e["changedFiles"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        if e["files"].as_array().is_none_or(Vec::is_empty) && !changed.is_empty() {
+            let what = if changed.len() == 1 { "Fichero cambiado" } else { "Ficheros cambiados" };
+            parts.push(format!("{what}: {}", file_names(&changed)));
+        }
+        let more = e["moreFiles"].as_u64().unwrap_or(0);
+        if more > 0 {
+            parts.push(format!("y {} más con cambios", count(more, "fichero", "ficheros")));
+        }
+        return (parts.join(" · "), quiet);
+    }
+    (String::new(), false)
 }
 
 fn between(s: &str, tag: &str) -> Option<String> {
@@ -977,7 +1235,7 @@ fn trunc(s: &str, max: usize) -> String {
     format!("{}\n… ({} bytes más)", &s[..end], s.len() - end)
 }
 
-fn trunc_line(s: &str, max: usize) -> String {
+pub(crate) fn trunc_line(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
     }
@@ -1284,17 +1542,99 @@ mod tests {
         assert!(matches!(parse_line(l).as_slice(), [Item::AgentReport { agent_id, text, .. }] if agent_id == "a1" && text == "informe final"));
     }
 
+    /// Lo que se ve bajo cada llamada, sacado de `toolUseResult`: diffs y resumen de una línea.
+    #[test]
+    fn tool_result_details() {
+        let line = |detail: &str, text: &str| {
+            format!(r#"{{"parentUuid":"p","isSidechain":false,"type":"user","message":{{"role":"user","content":[{{"tool_use_id":"t1","type":"tool_result","content":"{text}"}}]}},"toolUseResult":{detail},"timestamp":"t"}}"#)
+        };
+        let one = |l: &str| match parse_line(l).into_iter().next() {
+            Some(Item::ToolResult { diffs, brief, quiet, .. }) => (diffs, brief, quiet),
+            other => panic!("{other:?}"),
+        };
+        // Edit: el diff con dónde empieza; su texto no dice más.
+        let (d, b, q) = one(&line(
+            r#"{"filePath":"/p/a.rs","oldString":"x","newString":"y","originalFile":"…","structuredPatch":[{"oldStart":3,"oldLines":2,"newStart":3,"newLines":3,"lines":[" a","-x","+y","+z"]}],"userModified":false,"replaceAll":false}"#,
+            "The file /p/a.rs has been updated successfully.",
+        ));
+        let lines = [" a", "-x", "+y", "+z"].map(String::from).to_vec();
+        let hunk = Hunk { old_start: 3, new_start: 3, lines };
+        assert_eq!(d, [FileDiff { path: "/p/a.rs".into(), added: 2, removed: 1, hunks: vec![hunk], ..Default::default() }]);
+        assert!(b.is_empty() && q);
+        // Write de un fichero nuevo: entero, como añadido.
+        let (d, _, q) = one(&line(
+            r#"{"type":"create","filePath":"/p/n.txt","content":"uno\ndos\n","structuredPatch":[],"originalFile":null}"#,
+            "File created successfully at: /p/n.txt",
+        ));
+        assert!(q && d.len() == 1 && d[0].created && d[0].added == 2 && d[0].hunks[0].lines == ["+uno", "+dos"]);
+        // Read: las líneas leídas, o el tramo.
+        let read = |n: u32, start: u32, total: u32| {
+            let detail = format!(r#"{{"type":"text","file":{{"filePath":"/p/a.rs","content":"…","numLines":{n},"startLine":{start},"totalLines":{total}}}}}"#);
+            one(&line(&detail, "x")).1
+        };
+        assert_eq!(read(148, 1, 148), "Leídas 148 líneas");
+        assert_eq!(read(50, 200, 1300), "Líneas 200–249 de 1300");
+        // WebFetch, WebSearch, Grep.
+        assert_eq!(one(&line(r#"{"bytes":12600,"code":200,"codeText":"OK","durationMs":5,"result":"…","url":"u"}"#, "x")).1, "Recibidos 12,3 KB (200 OK)");
+        assert_eq!(one(&line(r#"{"query":"q","results":[],"durationSeconds":5.24,"searchCount":1}"#, "x")).1, "1 búsqueda en 5,2 s");
+        assert_eq!(one(&line(r#"{"mode":"files_with_matches","filenames":["a"],"numFiles":3}"#, "x")).1, "3 ficheros");
+        // Bash: su salida a la vista, con los ficheros que tocó.
+        let (d, b, q) = one(&line(
+            r#"{"stdout":"ok","stderr":"","interrupted":false,"isImage":false,"noOutputExpected":false,"bashEditDiff":{"changedFiles":["/p/a.rs"],"files":[{"filePath":"/p/a.rs","hunks":[{"oldStart":1,"oldLines":1,"newStart":1,"newLines":1,"lines":["-a","+b"]}]}],"moreFiles":2}}"#,
+            "ok",
+        ));
+        assert!(!q && d.len() == 1 && d[0].path == "/p/a.rs" && (d[0].added, d[0].removed) == (1, 1));
+        assert_eq!(b, "y 2 ficheros más con cambios");
+        // Sin diff disponible: los nombres de los que cambió.
+        let (_, b, q) = one(&line(
+            r#"{"stdout":"","stderr":"","interrupted":false,"isImage":false,"noOutputExpected":false,"bashEditDiff":{"changedFiles":["/p/a.rs","/q/b.rs"],"files":[],"moreFiles":0,"unavailable":true}}"#,
+            "",
+        ));
+        assert!(!q && b == "Ficheros cambiados: a.rs, b.rs");
+        // En segundo plano, sólo el aviso (su texto es el id y el fichero de salida).
+        let (_, b, q) = one(&line(
+            r#"{"stdout":"","stderr":"","interrupted":false,"isImage":false,"noOutputExpected":false,"backgroundTaskId":"b1"}"#,
+            "Command running in background with ID: b1.",
+        ));
+        assert!(q && b == "En segundo plano");
+        // Un error (toolUseResult es texto): sólo el texto.
+        let (d, b, q) = one(&line(r#""Error: String to replace not found""#, "Error"));
+        assert!(d.is_empty() && b.is_empty() && !q);
+    }
+
+    /// Un diff enorme viaja recortado, pero las cuentas son de todo.
+    #[test]
+    fn long_diff_capped() {
+        let lines: Vec<String> = (0..500).map(|n| format!("+l{n}")).collect();
+        let r = serde_json::json!({"filePath": "/p/a", "structuredPatch": [{"oldStart": 1, "newStart": 1, "lines": lines}]});
+        let d = diffs_of(&r);
+        assert_eq!((d[0].added, d[0].omitted, d[0].hunks[0].lines.len()), (500, 100, MAX_DIFF_LINES));
+    }
+
     /// CCDESK_TEST_JSONL=<fichero> cargo test real_file -- --nocapture
     #[test]
     fn real_file() {
         let Ok(p) = std::env::var("CCDESK_TEST_JSONL") else { return };
         let c = Cache::open("k", "s", Path::new(&p)).unwrap();
         let mut counts = std::collections::BTreeMap::new();
+        let mut briefs = std::collections::BTreeMap::new();
+        let (mut with_diffs, mut quiet_n) = (0, 0);
         for it in &c.items {
             let k = serde_json::to_value(it).unwrap()["kind"].as_str().unwrap().to_string();
             *counts.entry(k).or_insert(0) += 1;
+            if let Item::ToolResult { diffs, brief, quiet, .. } = it {
+                with_diffs += usize::from(!diffs.is_empty());
+                quiet_n += usize::from(*quiet);
+                // Sin cifras, para agrupar los resúmenes iguales.
+                let shape: String = brief.chars().map(|ch| if ch.is_ascii_digit() { '#' } else { ch }).collect();
+                *briefs.entry(shape).or_insert(0) += 1;
+            }
         }
         println!("{counts:?}");
+        println!("resultados con diff: {with_diffs}; sin texto a la vista: {quiet_n}");
+        for (b, n) in briefs {
+            println!("{n:6} «{}»", b.chars().take(80).collect::<String>());
+        }
         assert!(counts.contains_key("assistant"));
     }
 }

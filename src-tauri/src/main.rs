@@ -76,6 +76,7 @@ fn main() {
         replies: Mutex::new(std::collections::HashMap::new()),
         pending: Mutex::new(std::collections::HashMap::new()),
         stopping: Mutex::new(std::collections::HashMap::new()),
+        live: Mutex::new(std::collections::HashMap::new()),
     });
     let poller_core = core.clone();
 
@@ -203,6 +204,7 @@ fn main() {
             app::prompt_history,
             app::agent_activity,
             app::agent_transcript,
+            app::live_output,
             app::notes_get,
             app::notes_save,
             app::search_sessions,

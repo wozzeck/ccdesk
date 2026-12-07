@@ -1,6 +1,9 @@
 <script lang="ts">
   // Pinta una lista de items de transcript (conversación principal o de un subagente).
-  import { api, errText, type ImgRef, type Item } from './api';
+  import { untrack } from 'svelte';
+  import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+  import { api, errText, type ImgRef, type Item, type LiveOut } from './api';
+  import { clip, diffDelta, diffRows, elapsed } from './diff';
   import { renderMarkdown } from './markdown';
   import Spinner from './Spinner.svelte';
   import MediaStrip from './MediaStrip.svelte';
@@ -39,6 +42,14 @@
     sessionKey?: string;
     /** Carpeta de la sesión: base de las rutas relativas que no se encuentran de otro modo. */
     cwd?: string;
+    /** El turno sigue (Claude trabaja, pregunta o pide permiso): sus herramientas se ven
+     *  desplegadas, como en la consola, y se pliegan al terminar. */
+    working?: boolean;
+    /** Sesión cuyos procesos se miran para enseñar en directo la salida de los comandos en marcha. */
+    liveKey?: string;
+    /** La vista sigue lo último (pegada abajo). Si no, al acabar el turno no se pliega nada: estás
+     *  leyendo más arriba y se te movería. */
+    following?: () => boolean;
     onToast: (m: string) => void;
     onOpenAgent: (toolUseId: string, title: string) => void;
   }
@@ -52,6 +63,9 @@
     queueSince = 0,
     sessionKey = '',
     cwd = '',
+    working = false,
+    liveKey = '',
+    following,
     onToast,
     onOpenAgent,
   }: Props = $props();
@@ -129,15 +143,19 @@
     | { t: 'notice'; i: number; text: string }
     | { t: 'summary'; i: number; text: string };
 
+  const results = $derived.by(() => {
+    const m = new Map<string, ResultItem>();
+    for (const it of items) if (it.kind === 'toolResult') m.set(it.toolUseId, it);
+    return m;
+  });
+
   const rows = $derived.by(() => {
-    const results = new Map<string, ResultItem>();
     const agentResults = new Map<string, AgentResult>();
     const notices = new Map<string, TaskNotice>();
     const reports = new Map<string, string>();
     const toolIds = new Set<string>();
     for (const it of items) {
-      if (it.kind === 'toolResult') results.set(it.toolUseId, it);
-      else if (it.kind === 'agentReport') reports.set(it.agentId, it.text);
+      if (it.kind === 'agentReport') reports.set(it.agentId, it.text);
       else if (it.kind === 'agentResult') agentResults.set(it.toolUseId, it);
       else if (it.kind === 'taskNotice') notices.set(it.toolUseId, it);
       else if (it.kind === 'tool' || it.kind === 'agent') toolIds.add(it.id);
@@ -320,6 +338,102 @@
     }
   });
 
+  // ── herramientas: desplegadas mientras dura el turno (como en la consola), plegadas al acabar ──
+  /** Primer item del turno en curso: lo último que lo abrió (tu mensaje, lo que sale de la cola, como
+   *  el aviso de un subagente que termina, o un comando). Sin ninguno a la vista, el turno empezó
+   *  antes de lo cargado. */
+  const turnStart = $derived.by(() => {
+    for (let k = items.length - 1; k >= 0; k--) {
+      const it = items[k];
+      if ((it.kind === 'user' && !it.midTurn) || it.kind === 'queueTaken' || it.kind === 'command') return startIndex + k;
+    }
+    return startIndex - 1;
+  });
+  /** Grupos que has abierto o cerrado tú (por el id de su primera llamada): mandan sobre lo
+   *  automático. Por id y no por posición: el componente sigue al cambiar de sesión. */
+  const manual = new SvelteMap<string, boolean>();
+  const groupOpen = (id: string, i: number) => manual.get(id) ?? (working && i > turnStart);
+  /** Llamadas desplegadas del todo: entrada y salida completas. */
+  const full = new SvelteSet<string>();
+  /** `data-toggle`: «g:<id>» un grupo (con la posición de su fila), «t:<id>» una llamada. */
+  function toggle(key: string, i: number) {
+    const id = key.slice(2);
+    if (key.startsWith('g:')) manual.set(id, !groupOpen(id, i));
+    else if (full.has(id)) full.delete(id);
+    else full.add(id);
+  }
+  // Al acabar el turno, si estás leyendo más arriba, lo del turno se queda abierto como si lo
+  // hubieras abierto tú. Antes de pintar: así no llega a plegarse y volver a abrirse.
+  let wasWorking = untrack(() => working);
+  $effect.pre(() => {
+    const w = working;
+    if (wasWorking && !w && following && !following())
+      untrack(() => {
+        for (const r of rows) {
+          const id = r.t === 'tools' ? r.tools[0].item.id : '';
+          if (id && r.i > turnStart && !manual.has(id)) manual.set(id, true);
+        }
+      });
+    wasWorking = w;
+  });
+
+  // Salida en directo de las llamadas a Bash que siguen sin resultado: el backend empareja cada una
+  // con su comando en marcha y lee lo último de su fichero de salida.
+  const liveReqs = $derived(
+    working && liveKey
+      ? items.flatMap((it) =>
+          it.kind === 'tool' && it.name === 'Bash' && !results.has(it.id)
+            ? [{ id: it.id, command: it.input, ts: Date.parse(it.ts) || 0 }]
+            : [],
+        )
+      : [],
+  );
+  const liveIds = $derived(liveReqs.map((r) => r.id).join(' '));
+  let liveOut = $state<Record<string, LiveOut>>({});
+  $effect(() => {
+    if (!liveIds) {
+      liveOut = {};
+      return;
+    }
+    const key = liveKey;
+    const reqs = untrack(() => liveReqs);
+    let stop = false;
+    let timer = 0;
+    const poll = async () => {
+      try {
+        const r = await api.liveOutput(key, reqs);
+        if (!stop) liveOut = Object.fromEntries(r.map((x) => [x.id, x]));
+      } catch {
+        // La sesión pudo cerrarse: el resultado ya llegará por el transcript.
+      }
+      if (!stop) timer = window.setTimeout(poll, 700);
+    };
+    poll();
+    return () => {
+      stop = true;
+      clearTimeout(timer);
+    };
+  });
+  // Reloj de segundos para lo que lleva en marcha cada comando (sólo mientras hay alguno).
+  let now = $state(Date.now());
+  $effect(() => {
+    if (!liveIds) return;
+    now = Date.now();
+    const t = setInterval(() => (now = Date.now()), 1000);
+    return () => clearInterval(t);
+  });
+
+  /** Líneas de una salida y de un diff que se ven sin desplegar la llamada. */
+  const OUT_LINES = 6;
+  const DIFF_LINES = 40;
+  const firstLine = (s: string) => s.split('\n', 1)[0];
+  /** El resumen de Bash es su descripción; si no la tiene, el comando (recortado). */
+  function sameCommand(summary: string, input: string): boolean {
+    const s = summary.endsWith('…') ? summary.slice(0, -1) : summary;
+    return firstLine(input).trim().startsWith(s.trim());
+  }
+  const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
   // ── rutas de fichero: icono para abrirlas (filerefs.ts) ──
   // Las absolutas que han usado las herramientas sirven de base a las relativas del texto. Cada
   // cambio en la conversación resuelve las rutas nuevas (las del markdown llegan con el HTML).
@@ -391,9 +505,10 @@
     return r && 'text' in r ? r.text : '';
   }
 
-  // Los botones de copiar no se quedan con el foco: sin anillo azul y el cursor sigue en la caja.
+  // Los botones de copiar y lo que pliega o despliega las herramientas no se quedan con el foco: sin
+  // anillo azul y el cursor sigue en la caja.
   function onMouseDown(e: MouseEvent) {
-    if ((e.target as HTMLElement).closest('.msg-tools button, .copy-code, .open-file')) e.preventDefault();
+    if ((e.target as HTMLElement).closest('.msg-tools button, .copy-code, .open-file, [data-toggle]')) e.preventDefault();
   }
 
   function onClick(e: MouseEvent) {
@@ -423,6 +538,11 @@
     if (cc) {
       const pre = cc.parentElement?.querySelector('pre');
       if (pre && copyPlain((pre.textContent ?? '').replace(/\n$/, ''))) flash(cc as HTMLElement);
+      return;
+    }
+    const tg = t.closest<HTMLElement>('[data-toggle]');
+    if (tg) {
+      toggle(tg.dataset.toggle!, Number(tg.closest<HTMLElement>('.tools')?.dataset.i));
       return;
     }
     const btn = t.closest('[data-act]') as HTMLElement | null;
@@ -458,6 +578,91 @@
      línea, la ruta se recorta y el icono sigue a la vista. Con otra ruta, elemento nuevo (sin el
      estado resuelto de la anterior). -->
 {#snippet fileRef(text: string, ref: string, line: boolean)}{#key ref}<span class="fref" class:fref-line={line} data-ref={ref}><span class="fp">{text}</span><button class="open-file" type="button" tabindex="-1" aria-label="Abrir">{@html OPEN_ICON}</button></span>{/key}{/snippet}
+
+<!-- Líneas añadidas y quitadas, en verde y rojo. -->
+{#snippet delta(d: { add: number; del: number })}<span class="tdelta"
+    >{#if d.add}<span class="d-add">+{d.add}</span>{/if}{#if d.del}<span class="d-del">−{d.del}</span>{/if}</span
+  >{/snippet}
+
+<!-- Una llamada a una herramienta, como en la consola: su línea (al pulsarla, la llamada entera) y
+     debajo lo que hizo: el comando, la salida (en directo mientras corre), el resumen de una línea y
+     los diffs. Sin desplegar, las salidas y los diffs largos se recortan. -->
+{#snippet tool(t: { item: ToolItem; result?: ResultItem })}
+  {@const r = t.result}
+  {@const id = t.item.id}
+  {@const whole = full.has(id)}
+  {@const bash = t.item.name === 'Bash'}
+  {@const lv = r ? undefined : liveOut[id]}
+  {@const diffs = r?.diffs ?? []}
+  {@const d = diffDelta(diffs)}
+  <div class="tool" class:whole>
+    <div class="tool-head" data-toggle="t:{id}" title={whole ? 'Ver menos' : 'Ver la llamada entera'}>
+      <span class="tname">{t.item.name}</span>
+      <span class="tsum"
+        >{#if FILE_TOOLS.has(t.item.name)}{@render fileRef(t.item.summary, t.item.summary, true)}{:else}{t.item.summary}{/if}</span
+      >
+      {#if !bash && diffs[0]?.created}<span class="ttag">nuevo</span>{/if}
+      {#if d}{@render delta(d)}{/if}
+      <span class="tstate" class:err={r?.isError}
+        >{#if r}{r.isError ? '✗' : '✓'}{:else if busy}{#if bash}<span class="telapsed">{elapsed(now - Date.parse(t.item.ts))}</span>{/if}<Spinner
+            size={11}
+          />{:else}…{/if}</span
+      >
+    </div>
+    <div class="tbody">
+      {#if bash && t.item.input}
+        {#if whole}<pre class="tin">{t.item.input}</pre>
+        {:else if !sameCommand(t.item.summary, t.item.input)}<div class="tcmd">$ {firstLine(t.item.input)}</div>{/if}
+      {:else if whole && !diffs.length}
+        <pre class="tin">{t.item.input}</pre>
+      {/if}
+      {#if !r}
+        {#if lv?.tail}
+          {@const before = lv.lines - lv.tail.split('\n').length}
+          <pre class="tout tshort tlive">{#if before > 0}<span class="tdim">… {plural(before, 'línea', 'líneas')} antes</span
+              >{'\n'}{/if}{lv.tail}</pre>
+        {/if}
+      {:else}
+        {#if r.brief}<div class="tbrief">{r.brief}</div>{/if}
+        {#if diffs.length}
+          {@const dv = diffRows(diffs, whole ? Infinity : DIFF_LINES, bash)}
+          <div class="tdiff">
+            {#each dv.rows as dr, k (k)}
+              {#if dr.k === 'file'}
+                <div class="dfile">{@render fileRef(dr.path, dr.path, true)}{#if dr.tag}<span class="ttag">{dr.tag}</span>{/if}</div>
+              {:else if dr.k === 'gap'}
+                <div class="dgap">⋯</div>
+              {:else}
+                <div class="dl" class:d-add={dr.t === '+'} class:d-del={dr.t === '-'}>
+                  <span class="dn">{dr.n ?? ''}</span><span class="ds">{dr.t === '-' ? '−' : dr.t === '+' ? '+' : ''}</span
+                  ><span class="dt">{dr.text}</span>
+                </div>
+              {/if}
+            {/each}
+          </div>
+          {#if dv.hidden && !whole}
+            <button class="tmore" data-toggle="t:{id}">+{plural(dv.hidden, 'línea', 'líneas')}</button>
+          {:else if dv.hidden}
+            <div class="tbrief">… y {plural(dv.hidden, 'línea', 'líneas')} más, que no se cargan</div>
+          {/if}
+        {/if}
+        {#if whole || r.isError || !r.quiet}
+          {#if r.text.trim()}
+            {#if whole}
+              <pre class="tout" class:err={r.isError}>{r.text}</pre>
+            {:else}
+              {@const c = clip(r.text, OUT_LINES)}
+              <pre class="tout tshort" class:err={r.isError}>{c.text}</pre>
+              {#if c.hidden}<button class="tmore" data-toggle="t:{id}">+{plural(c.hidden, 'línea', 'líneas')}</button>{/if}
+            {/if}
+          {:else if bash && !r.brief && !diffs.length}
+            <div class="tbrief">Sin salida</div>
+          {/if}
+        {/if}
+      {/if}
+    </div>
+  </div>
+{/snippet}
 
 <!-- Pastilla con la hora del mensaje (tuyo o de Claude): sale al pasar por encima. -->
 {#snippet when(at: number)}{#if at}<span class="msg-time" title={fullDate(at)}>{ago(at, clock.now)}</span>{/if}{/snippet}
@@ -506,35 +711,31 @@
         {@render when(row.at)}
       </div>
     {:else if row.t === 'tools'}
+      {@const gid = row.tools[0].item.id}
+      {@const open = groupOpen(gid, row.i)}
       {@const running = row.tools.some((t) => !t.result)}
       {@const failed = row.tools.some((t) => t.result?.isError)}
       {@const lastTool = row.tools[row.tools.length - 1].item}
-      <details class="tools">
-        <summary>
+      {@const gd = diffDelta(row.tools.flatMap((t) => t.result?.diffs ?? []))}
+      <div class="tools" class:open data-i={row.i}>
+        <div class="tools-head" data-toggle="g:{gid}" title={open ? 'Plegar' : 'Desplegar'}>
           <span class="tool-ic"
             >{#if running && busy}<Spinner size={12} />{:else}{failed ? '✗' : '⚙'}{/if}</span
           >
           <span class="tool-names">{toolsLabel(row.tools)}</span>
-          <span class="tool-last"
-            >{#if FILE_TOOLS.has(lastTool.name)}{@render fileRef(lastTool.summary, lastTool.summary, true)}{:else}{lastTool.summary}{/if}</span
-          >
-        </summary>
-        {#each row.tools as t (t.item.id)}
-          <details class="tool">
-            <summary>
-              <span class="tname">{t.item.name}</span>
-              <span class="tsum"
-                >{#if FILE_TOOLS.has(t.item.name)}{@render fileRef(t.item.summary, t.item.summary, true)}{:else}{t.item.summary}{/if}</span
-              >
-              <span class="tstate" class:err={t.result?.isError}
-                >{t.result ? (t.result.isError ? '✗' : '✓') : '…'}</span
-              >
-            </summary>
-            <pre class="tin">{t.item.input}</pre>
-            {#if t.result}<pre class="tout" class:err={t.result.isError}>{t.result.text}</pre>{/if}
-          </details>
-        {/each}
-      </details>
+          {#if !open}
+            <span class="tool-last"
+              >{#if FILE_TOOLS.has(lastTool.name)}{@render fileRef(lastTool.summary, lastTool.summary, true)}{:else}{lastTool.summary}{/if}</span
+            >
+          {/if}
+          {#if gd}{@render delta(gd)}{/if}
+        </div>
+        {#if open}
+          <div class="tool-list">
+            {#each row.tools as t (t.item.id)}{@render tool(t)}{/each}
+          </div>
+        {/if}
+      </div>
       <!-- Lo que Claude ha mirado (fotos, capturas…), a la vista sin desplegar las herramientas. -->
       {@const imgs = ui.showMedia ? row.tools.flatMap((t) => t.result?.images ?? []) : []}
       {@const shots = ui.showMedia ? shotsOf(row.tools) : []}

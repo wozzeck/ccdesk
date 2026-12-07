@@ -56,6 +56,9 @@ pub struct Core {
     /// Sesiones a las que ccdesk ha pedido cerrarse, y cuándo: mientras se cierran no se avisa
     /// de ellas (al salir pasan por «trabajando» y vuelven a reposo).
     pub stopping: Mutex<HashMap<String, Instant>>,
+    /// Salida de los comandos en marcha que sigue la interfaz (`live_output`): bytes leídos de
+    /// cada fichero y saltos de línea vistos en ellos.
+    pub live: Mutex<HashMap<PathBuf, (u64, u64)>>,
 }
 
 /// Cambio de modelo o de effort pedido con la sesión ocupada (trabajando, pidiendo permiso,
@@ -3266,6 +3269,131 @@ pub async fn agent_transcript(core: State<'_, Shared>, tool_use_id: String) -> R
     .ok_or_else(|| "No encuentro el transcript de este subagente".to_string())
 }
 
+/// Una llamada a Bash sin resultado que la interfaz quiere seguir: su comando, como lo trae el
+/// transcript (quizá recortado), y cuándo se pidió (ms).
+#[derive(Deserialize, Debug)]
+pub struct LiveReq {
+    id: String,
+    command: String,
+    ts: u64,
+}
+
+/// Lo último que ha escrito su comando y cuántas líneas lleva.
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveOut {
+    id: String,
+    tail: String,
+    lines: u64,
+}
+
+/// Líneas que se enseñan de un comando en marcha: como la consola, sólo las últimas.
+const LIVE_LINES: usize = 6;
+/// Cuánto se lee del final de su salida para sacarlas.
+const LIVE_TAIL: u64 = 16 * 1024;
+
+/// 2: el mismo comando; 1: el que corre lo contiene (lo ha reescrito un hook, p. ej. con un
+/// prefijo); 0: otro. Del pedido vale el principio: la interfaz recibe los largos recortados.
+fn same_command(running: &str, asked: &str) -> u8 {
+    let asked = asked.split_once("\n… (").map_or(asked, |(a, _)| a).trim();
+    let running = running.trim();
+    if asked.is_empty() {
+        0
+    } else if running == asked {
+        2
+    } else if running.contains(asked) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Empareja cada llamada con su comando en marcha (índices en `reqs` y `run`): por el texto,
+/// primero los iguales. Si queda una sola llamada sin pareja y un solo comando libre que empezó
+/// después de pedirse, son ella y él. Los demás comandos (de subagentes, en segundo plano) sobran.
+fn pair_live(reqs: &[LiveReq], run: &[mem::Running]) -> Vec<(usize, usize)> {
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for level in [2, 1] {
+        for (i, r) in reqs.iter().enumerate() {
+            if pairs.iter().any(|&(a, _)| a == i) {
+                continue;
+            }
+            let found = (0..run.len())
+                .find(|&j| !pairs.iter().any(|&(_, b)| b == j) && same_command(&run[j].command, &r.command) == level);
+            if let Some(j) = found {
+                pairs.push((i, j));
+            }
+        }
+    }
+    let left: Vec<usize> = (0..reqs.len()).filter(|&i| !pairs.iter().any(|&(a, _)| a == i)).collect();
+    if let &[i] = left.as_slice() {
+        let free: Vec<usize> = (0..run.len())
+            .filter(|&j| !pairs.iter().any(|&(_, b)| b == j) && run[j].since + 3000 >= reqs[i].ts)
+            .collect();
+        if let &[j] = free.as_slice() {
+            pairs.push((i, j));
+        }
+    }
+    pairs
+}
+
+/// Las últimas líneas que ha escrito un comando (sin secuencias ANSI y, de una barra de progreso
+/// que se reescribe con `\r`, lo último) y cuántas lleva. Las líneas se cuentan sólo en lo nuevo
+/// desde la vez anterior (`seen`: fichero → bytes leídos y saltos de línea vistos).
+fn live_tail(path: &Path, seen: &mut HashMap<PathBuf, (u64, u64)>) -> Option<(String, u64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let (mut off, mut breaks) = seen.get(path).copied().filter(|&(o, _)| o <= len).unwrap_or((0, 0));
+    f.seek(SeekFrom::Start(off)).ok()?;
+    let mut buf = vec![0u8; 64 * 1024];
+    while off < len {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        breaks += buf[..n].iter().filter(|&&b| b == b'\n').count() as u64;
+        off += n as u64;
+    }
+    seen.insert(path.to_path_buf(), (off, breaks));
+    let start = len.saturating_sub(LIVE_TAIL);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut raw = Vec::new();
+    f.by_ref().take(len - start).read_to_end(&mut raw).ok()?;
+    let partial = raw.last().is_some_and(|&b| b != b'\n');
+    let text = transcript::strip_ansi(&String::from_utf8_lossy(&raw));
+    let mut lines: Vec<&str> =
+        text.split('\n').map(|l| l.split('\r').filter(|s| !s.trim().is_empty()).last().unwrap_or("")).collect();
+    if start > 0 && !lines.is_empty() {
+        lines.remove(0); // empieza a medias
+    }
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    let keep = &lines[lines.len().saturating_sub(LIVE_LINES)..];
+    let tail = keep.iter().map(|l| transcript::trunc_line(l, 300)).collect::<Vec<_>>().join("\n");
+    Some((tail, breaks + u64::from(partial)))
+}
+
+/// Lo último que llevan escrito los comandos de estas llamadas a Bash de la sesión `key` (de su
+/// conversación o de uno de sus subagentes), como lo enseña la consola mientras corren.
+#[tauri::command]
+pub async fn live_output(core: State<'_, Shared>, key: String, reqs: Vec<LiveReq>) -> Result<Vec<LiveOut>, String> {
+    let pid = core.views.lock().unwrap().iter().find(|v| v.key == key).and_then(|v| v.pid);
+    let Some(pid) = pid else { return Ok(vec![]) };
+    let run = mem::running(pid);
+    let pairs = pair_live(&reqs, &run);
+    let mut seen = core.live.lock().unwrap();
+    seen.retain(|p, _| p.exists());
+    Ok(pairs
+        .into_iter()
+        .filter_map(|(i, j)| {
+            let (tail, lines) = live_tail(&run[j].output, &mut seen)?;
+            Some(LiveOut { id: reqs[i].id.clone(), tail, lines })
+        })
+        .collect())
+}
+
 #[tauri::command]
 pub fn notes_get(core: State<'_, Shared>, key: String) -> Vec<state::Note> {
     core.persist.lock().unwrap().notes.get(&key).cloned().unwrap_or_default()
@@ -3547,6 +3675,49 @@ pub fn spawn_poller(app: AppHandle, core: Shared) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn live_pairs() {
+        use super::{pair_live, LiveReq};
+        use crate::mem::Running;
+        let req = |id: &str, command: &str, ts: u64| LiveReq { id: id.into(), command: command.into(), ts };
+        let run = |command: &str, since: u64| Running {
+            command: command.into(),
+            output: std::path::PathBuf::from(format!("/t/{since}.output")),
+            since,
+        };
+        // Por el texto: dos en paralelo, uno reescrito por un hook (rtk), y otro que sobra (de un
+        // subagente o en segundo plano).
+        let reqs = [req("a", "git status", 1000), req("b", "cargo build", 1000)];
+        let runs = [run("ls -la", 900), run("cargo build", 1100), run("rtk git status", 1100)];
+        assert_eq!(pair_live(&reqs, &runs), [(1, 1), (0, 2)]);
+        // Recortado por la interfaz: vale el principio.
+        let long = format!("{}\n… (20 bytes más)", "x".repeat(50));
+        assert_eq!(pair_live(&[req("a", &long, 0)], &[run(&"x".repeat(70), 5)]), [(0, 0)]);
+        // Sin texto que case: si sólo queda uno de cada y el comando empezó después, son pareja; si
+        // empezó antes (uno en segundo plano) o hay dos candidatos, no.
+        assert_eq!(pair_live(&[req("a", "otro", 10_000)], &[run("distinto", 10_500)]), [(0, 0)]);
+        assert!(pair_live(&[req("a", "otro", 10_000)], &[run("distinto", 1_000)]).is_empty());
+        assert!(pair_live(&[req("a", "otro", 10_000)], &[run("x", 10_500), run("y", 10_600)]).is_empty());
+    }
+
+    #[test]
+    fn live_tails() {
+        use std::io::Write;
+        let d = std::env::temp_dir().join(format!("ccdesk-live-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("b1.output");
+        let mut seen = std::collections::HashMap::new();
+        // Sin colores y, de la barra de progreso, lo último.
+        std::fs::write(&p, "uno\n\x1b[32mdos\x1b[0m\n10%\r50%\r100%\n").unwrap();
+        assert_eq!(super::live_tail(&p, &mut seen), Some(("uno\ndos\n100%".into(), 3)));
+        // Lo nuevo se suma a la cuenta; se ven las seis últimas, con la que va a medias.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        write!(f, "{}a medias", (4..=12).map(|n| format!("l{n}\n")).collect::<String>()).unwrap();
+        drop(f);
+        assert_eq!(super::live_tail(&p, &mut seen), Some(("l8\nl9\nl10\nl11\nl12\na medias".into(), 13)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn model_picker_rows() {
         let sc = "   Select model\n   ↑ 2.  Opus 5.5               For complex work\n     3.  Fable 5.1              For your toughest challenges\n   ❯ 4.  Sonnet 5.5 ✔           Most efficient\n      … +9 models\n";
