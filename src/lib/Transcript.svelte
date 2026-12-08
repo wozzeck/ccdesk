@@ -15,6 +15,7 @@
   import { FILE_TOOLS, IMAGE_RE, OPEN_ICON, resolveFileRefs, splitRefs } from './filerefs';
   import { splitAttachments, type AttSeg } from './files';
   import { ago, clock, fullDate } from './clock.svelte';
+  import { unfold } from './motion';
 
   /** Imágenes de un mensaje tuyo (cada una una vez), para sus miniaturas. */
   function attFiles(segs: AttSeg[]): { path: string; label: string }[] {
@@ -403,6 +404,30 @@
     else if (full.has(id)) full.delete(id);
     else full.add(id);
   }
+  // Los cuadros que aparecen o desaparecen (la salida de una llamada, un grupo) crecen y se encogen en
+  // altura (`unfold`), para que la conversación no salte. Pero no si la lista se ha cambiado entera por
+  // otra (otra sesión, o lo anterior que se trae): las filas van por posición, así que con otra
+  // conversación debajo se abrirían y cerrarían cuadros que no tienen nada que ver. El visor de
+  // subagentes también sustituye la lista en cada refresco, pero empieza igual: eso sí es lo nuevo.
+  // (no es estado: solo se mira al empezar cada transicion)
+  const motion = { calm: false };
+  let shownItems: Item[] | null = null;
+  let shownStart = -1;
+  $effect.pre(() => {
+    const a = items;
+    const s = startIndex;
+    untrack(() => {
+      if (a === shownItems && s === shownStart) return;
+      const b = shownItems;
+      const grows = !!b && s === shownStart && b.length > 0 && a.length >= b.length && a[0].ts === b[0].ts && a[0].kind === b[0].kind;
+      shownItems = a;
+      shownStart = s;
+      if (grows) return;
+      motion.calm = true;
+      requestAnimationFrame(() => requestAnimationFrame(() => (motion.calm = false)));
+    });
+  });
+
   // Al acabar el turno, si estás leyendo más arriba, lo que estaba abierto se queda como estaba.
   // Antes de pintar: así no llega a plegarse y volver a abrirse.
   let wasWorking = untrack(() => working);
@@ -636,7 +661,7 @@
   {@const lv = r ? undefined : liveOut[id]}
   {@const diffs = r?.diffs ?? []}
   {@const d = diffDelta(diffs)}
-  <div class="tool" class:whole>
+  <div class="tool" class:whole in:unfold={{ quiet: motion.calm }}>
     <div class="tool-head" data-toggle="t:{id}" title={whole ? 'Ver menos' : 'Ver la llamada entera'}>
       <span class="tname">{t.item.name}</span>
       <span class="tsum"
@@ -650,7 +675,7 @@
           />{:else}…{/if}</span
       >
     </div>
-    {#if body}<div class="tbody">
+    {#if body}<div class="tbody" transition:unfold={{ quiet: motion.calm }}>
       {#if bash && t.item.input}
         {#if whole}<pre class="tin">{t.item.input}</pre>
         {:else if !sameCommand(t.item.summary, t.item.input)}<div class="tcmd">$ {firstLine(t.item.input)}</div>{/if}
@@ -772,7 +797,7 @@
           {#if gd}{@render delta(gd)}{/if}
         </div>
         {#if open}
-          <div class="tool-list">
+          <div class="tool-list" transition:unfold={{ quiet: motion.calm }}>
             {#each row.tools as t (t.item.id)}{@render tool(t, bodyOpen(t, gid))}{/each}
           </div>
         {/if}
