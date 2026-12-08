@@ -14,7 +14,7 @@
   } from './lib/api';
   import Sidebar from './lib/Sidebar.svelte';
   import Icon from './lib/Icon.svelte';
-  import { ui } from './lib/ui.svelte';
+  import { ui, uiHooks } from './lib/ui.svelte';
   import Conversation from './lib/Conversation.svelte';
   import Composer from './lib/Composer.svelte';
   import HeadTitle from './lib/HeadTitle.svelte';
@@ -151,6 +151,7 @@
       sidebarWidth = s.settings.sidebarWidth || 290;
       notesOpen = s.settings.notesOpen ?? true;
       ui.toolsOpen = s.settings.toolsOpen ?? true;
+      ui.toolsBoxH = s.settings.toolsBoxH ?? 0;
       zoom = s.settings.zoom || 1;
     }
     const a = s.sessions.find((x) => x.key === activeKey);
@@ -214,6 +215,7 @@
       .then(applySnap)
       .catch((e) => toast(errText(e)));
   }
+  uiHooks.save = saveSettings;
 
   const BG_WARN =
     'tiene trabajo en segundo plano (comandos, Monitor o subagentes) y al detenerla se corta.';

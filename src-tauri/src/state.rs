@@ -22,6 +22,9 @@ pub struct Settings {
     /// Herramientas del turno en curso desplegadas, como en la consola (interruptor de la cabecera).
     /// Si no, sólo se despliega lo que está en marcha y cada llamada se pliega al terminar.
     pub tools_open: bool,
+    /// Alto (px) del cuadro de las herramientas del turno, elegido arrastrando su borde de abajo.
+    /// 0: el de por defecto (una parte de la ventana).
+    pub tools_box_h: u32,
     /// Modo YOLO: las sesiones arrancan con `--allow-dangerously-skip-permissions` y el modo
     /// bypass aparece en el desplegable.
     pub allow_yolo: bool,
@@ -54,6 +57,7 @@ impl Default for Settings {
             tmux_session: crate::tmux::DEFAULT_SESSION.to_string(),
             notes_open: true,
             tools_open: true,
+            tools_box_h: 0,
             allow_yolo: true,
             theme: "system".into(),
             zoom: 1.0,

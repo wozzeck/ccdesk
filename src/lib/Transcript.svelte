@@ -7,7 +7,7 @@
   import { renderMarkdown } from './markdown';
   import Spinner from './Spinner.svelte';
   import MediaStrip from './MediaStrip.svelte';
-  import { ui } from './ui.svelte';
+  import { ui, uiHooks } from './ui.svelte';
   import AgentCard from './AgentCard.svelte';
   import { outbox, flyIn, morph } from './outbox.svelte';
   import { queueReplica, squash } from './queue';
@@ -16,6 +16,8 @@
   import { splitAttachments, type AttSeg } from './files';
   import { ago, clock, fullDate } from './clock.svelte';
   import { unfold } from './motion';
+  import { toolBox, BOX_MIN } from './toolbox';
+  import Icon from './Icon.svelte';
 
   /** Imágenes de un mensaje tuyo (cada una una vez), para sus miniaturas. */
   function attFiles(segs: AttSeg[]): { path: string; label: string }[] {
@@ -404,6 +406,19 @@
     else if (full.has(id)) full.delete(id);
     else full.add(id);
   }
+  // Cuadro de las herramientas del turno: mientras Claude trabaja, cada grupo del turno va en un cuadro
+  // de alto fijo con scroll dentro (toolbox.ts), y la conversación no se mueve con lo que pasa dentro.
+  // Se cierra (suave) al acabar el turno, como el grupo. Los que se quedan abiertos al acabar porque
+  // estabas leyendo más arriba siguen en su cuadro; uno de otro turno que abres a mano, no.
+  const boxed = (gid: string, i: number) => (working && i > turnStart) || leftOpen.has(gid);
+  /** Grupos maximizados (el cuadro ocupa la vista de la conversación). */
+  const maxed = new SvelteSet<string>();
+  function setCap(gid: string, h: number, done: boolean) {
+    maxed.delete(gid);
+    ui.toolsBoxH = Math.max(BOX_MIN, h);
+    if (done) uiHooks.save({ toolsBoxH: ui.toolsBoxH });
+  }
+
   // Los cuadros que aparecen o desaparecen (la salida de una llamada, un grupo) crecen y se encogen en
   // altura (`unfold`), para que la conversación no salte. Pero no si la lista se ha cambiado entera por
   // otra (otra sesión, o lo anterior que se trae): las filas van por posición, así que con otra
@@ -606,6 +621,13 @@
       if (pre && copyPlain((pre.textContent ?? '').replace(/\n$/, ''))) flash(cc as HTMLElement);
       return;
     }
+    const mx = t.closest<HTMLElement>('[data-boxmax]');
+    if (mx) {
+      const id = mx.dataset.boxmax!;
+      if (maxed.has(id)) maxed.delete(id);
+      else maxed.add(id);
+      return;
+    }
     const tg = t.closest<HTMLElement>('[data-toggle]');
     if (tg) {
       toggle(tg.dataset.toggle!, !!tg.closest('.tools')?.classList.contains('open'));
@@ -783,6 +805,8 @@
       {@const failed = row.tools.some((t) => t.result?.isError)}
       {@const lastTool = row.tools[row.tools.length - 1].item}
       {@const gd = diffDelta(row.tools.flatMap((t) => t.result?.diffs ?? []))}
+      {@const inBox = open && boxed(gid, row.i)}
+      {@const big = maxed.has(gid)}
       <div class="tools" class:open>
         <div class="tools-head" data-toggle="g:{gid}" title={open ? 'Plegar' : 'Desplegar'}>
           <span class="tool-ic"
@@ -795,10 +819,25 @@
             >
           {/if}
           {#if gd}{@render delta(gd)}{/if}
+          {#if inBox}
+            <button class="tbox-max" data-boxmax={gid} title={big ? 'Volver al alto de antes' : 'Maximizar el cuadro'}
+              ><Icon name={big ? 'minimize' : 'maximize'} size={13} /></button
+            >
+          {/if}
         </div>
         {#if open}
-          <div class="tool-list" transition:unfold={{ quiet: motion.calm }}>
-            {#each row.tools as t (t.item.id)}{@render tool(t, bodyOpen(t, gid))}{/each}
+          <div
+            class="tool-box"
+            class:boxed={inBox}
+            transition:unfold={{ quiet: motion.calm }}
+            use:toolBox={{ boxed: inBox, maxed: big, cap: ui.toolsBoxH, onCap: (h, done) => setCap(gid, h, done) }}
+          >
+            {#if inBox}<div class="tbox-grip" title="Arrastra para cambiar el alto del cuadro"></div>{/if}
+            <div class="tool-list">
+              <div class="tool-list-in">
+                {#each row.tools as t (t.item.id)}{@render tool(t, bodyOpen(t, gid))}{/each}
+              </div>
+            </div>
           </div>
         {/if}
       </div>

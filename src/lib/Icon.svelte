@@ -1,7 +1,7 @@
 <script lang="ts">
   // Iconos de la interfaz (trazos al estilo Lucide, licencia ISC), en el color del texto.
   interface Props {
-    name: 'terminal' | 'todo' | 'settings' | 'send' | 'up' | 'down' | 'folder' | 'ram' | 'unfold';
+    name: 'terminal' | 'todo' | 'settings' | 'send' | 'up' | 'down' | 'folder' | 'ram' | 'unfold' | 'maximize' | 'minimize';
     size?: number;
   }
   let { name, size = 17 }: Props = $props();
@@ -51,6 +51,10 @@
     <path d="M12 22v-6M12 8V2M4 12H2M10 12H8M16 12h-2M22 12h-2" />
     <path d="m15 19-3 3-3-3" />
     <path d="m15 5-3-3-3 3" />
+  {:else if name === 'maximize'}
+    <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />
+  {:else if name === 'minimize'}
+    <path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7" />
   {:else if name === 'up'}
     <path d="m18 15-6-6-6 6" />
   {:else if name === 'down'}

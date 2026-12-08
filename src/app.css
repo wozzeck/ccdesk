@@ -1180,11 +1180,71 @@ footer {
   white-space: nowrap;
   opacity: 0.85;
 }
-.tool-list {
+.tool-box {
+  margin: 3px 0 8px 28px;
+}
+.tool-list-in {
   display: flex;
   flex-direction: column;
   gap: 7px;
-  margin: 3px 0 8px 28px;
+}
+/* Turno en curso: el grupo va en un cuadro de alto fijo y el texto hace scroll dentro (toolbox.ts),
+   así la conversación no se mueve con cada llamada. Cambia de alto arrastrando el asa de arriba o con
+   el botón de maximizar de la línea del grupo. */
+.tool-box.boxed {
+  margin-left: 22px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  overflow: hidden;
+}
+.tool-box.boxed .tool-list {
+  box-sizing: border-box;
+  padding: 7px 10px 7px 11px;
+}
+.tool-list.scrolls {
+  overflow-y: auto;
+}
+.tbox-grip {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  cursor: ns-resize;
+  touch-action: none;
+}
+.tbox-grip::before {
+  content: '';
+  width: 34px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--border);
+}
+.tbox-grip:hover::before,
+.tool-box.dragging .tbox-grip::before {
+  background: var(--muted);
+}
+html.tbox-resizing,
+html.tbox-resizing * {
+  cursor: ns-resize !important;
+  user-select: none !important;
+}
+.tbox-max {
+  flex: none;
+  display: inline-flex;
+  margin-left: auto;
+  padding: 2px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.tbox-max:hover {
+  background: var(--hover);
+  color: var(--text);
 }
 .tool-head {
   cursor: pointer;

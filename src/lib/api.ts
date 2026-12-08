@@ -89,6 +89,8 @@ export interface Settings {
   notesOpen: boolean;
   /** Herramientas del turno en curso desplegadas (si no, sólo lo que está en marcha). */
   toolsOpen: boolean;
+  /** Alto (px) del cuadro de las herramientas del turno; 0: el de por defecto. */
+  toolsBoxH: number;
   allowYolo: boolean;
   theme: 'system' | 'light' | 'dark' | 'sepia';
   zoom: number;
