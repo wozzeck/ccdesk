@@ -128,6 +128,8 @@ pub enum Item {
     },
     Tool {
         ts: String,
+        /// Mensaje de Claude que la pide: las llamadas en paralelo comparten mensaje.
+        msg_id: String,
         id: String,
         name: String,
         summary: String,
@@ -991,6 +993,7 @@ fn parse_assistant(v: &Value, ts: String) -> Vec<Item> {
                 let input = &b["input"];
                 out.push(Item::Tool {
                     ts: ts.clone(),
+                    msg_id: msg_id.clone(),
                     id: b["id"].as_str().unwrap_or("").to_string(),
                     summary: tool_summary(&name, input),
                     input: tool_input(&name, input),
@@ -1528,6 +1531,18 @@ mod tests {
         assert!(matches!(parse_line(res).as_slice(), [Item::AgentResult { text, tool_uses: Some(3), .. }] if text == "informe"));
         let note = r#"{"parentUuid":"p","isSidechain":false,"attachment":{"type":"queued_command","prompt":"<task-notification>\n<task-id>a1</task-id>\n<tool-use-id>tu1</tool-use-id>\n<status>completed</status>\n<summary>Agent \"Buscar\" finished</summary>\n<result>hecho</result>\n<usage><subagent_tokens>99</subagent_tokens><tool_uses>4</tool_uses><duration_ms>2000</duration_ms></usage>\n</task-notification>","origin":{"kind":"task-notification"}},"type":"attachment","timestamp":"t"}"#;
         assert!(matches!(parse_line(note).as_slice(), [Item::TaskNotice { tool_use_id, result, tokens: Some(99), .. }] if tool_use_id == "tu1" && result == "hecho"));
+    }
+
+    /// Cada llamada lleva el mensaje que la pide: las que van en paralelo (cada una en su línea del
+    /// transcript, con su hora) comparten mensaje; con él, la interfaz deja a la vista toda la tanda.
+    #[test]
+    fn tool_message_id() {
+        let a = r#"{"message":{"id":"m7","role":"assistant","content":[{"type":"tool_use","id":"tu1","name":"Read","input":{"file_path":"/a"}}]},"type":"assistant","timestamp":"t1"}"#;
+        let b = r#"{"message":{"id":"m7","role":"assistant","content":[{"type":"tool_use","id":"tu2","name":"Bash","input":{"command":"ls"}}]},"type":"assistant","timestamp":"t2"}"#;
+        assert!(matches!(parse_line(a).as_slice(), [Item::Tool { msg_id, id, .. }] if msg_id == "m7" && id == "tu1"));
+        assert!(matches!(parse_line(b).as_slice(), [Item::Tool { msg_id, id, .. }] if msg_id == "m7" && id == "tu2"));
+        let json = serde_json::to_string(&parse_line(a)[0]).unwrap();
+        assert!(json.contains(r#""msgId":"m7""#), "{json}");
     }
 
     #[test]

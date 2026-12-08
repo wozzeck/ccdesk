@@ -377,6 +377,7 @@ mod tests {
             Item::User { ts: ts(), text: "Revisa la Configuración".into(), mid_turn: false, images: vec![] },
             Item::Tool {
                 ts: ts(),
+                msg_id: String::new(),
                 id: "t".into(),
                 name: "Read".into(),
                 summary: "/x/configuracion.md".into(),

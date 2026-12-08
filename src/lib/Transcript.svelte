@@ -340,7 +340,8 @@
 
   // ── herramientas: desplegadas mientras dura el turno (como en la consola), plegadas al acabar.
   //    Con el interruptor de la cabecera apagado (`ui.toolsOpen`) sólo se ve abierto el último grupo
-  //    del turno, con cada llamada en su línea salvo las que están en marcha. ──
+  //    del turno, con cada llamada en su línea salvo las que están en marcha y lo último que ha
+  //    pedido Claude, que sigue a la vista hasta que pide otra cosa o acaba el turno. ──
   /** Primer item del turno en curso: lo último que lo abrió (tu mensaje, lo que sale de la cola, como
    *  el aviso de un subagente que termina, o un comando). Sin ninguno a la vista, el turno empezó
    *  antes de lo cargado. */
@@ -356,11 +357,29 @@
     for (let k = rows.length - 1; k >= 0; k--) if (rows[k].t === 'tools') return rows[k].i;
     return -1;
   });
+  /** Lo último que ha pedido Claude en el turno: la última llamada y, si pidió varias a la vez (mismo
+   *  mensaje), todas ellas. Con el interruptor apagado su salida no se pliega al terminar: se queda
+   *  hasta la siguiente llamada (otra herramienta o un subagente) o hasta que acaba el turno. */
+  const lastCalls = $derived.by(() => {
+    const ids = new Set<string>();
+    let msg: string | null = null;
+    for (let k = items.length - 1; k >= 0 && startIndex + k > turnStart; k--) {
+      const it = items[k];
+      if (it.kind === 'agent') break;
+      if (it.kind !== 'tool') continue;
+      if (msg === null) msg = it.msgId;
+      else if (!msg || it.msgId !== msg) break;
+      ids.add(it.id);
+    }
+    return ids;
+  });
   /** Grupos que has abierto o cerrado tú (por el id de su primera llamada): mandan sobre lo
    *  automático. Por id y no por posición: el componente sigue al cambiar de sesión. */
   const manual = new SvelteMap<string, boolean>();
   /** Grupos que siguen como estaban al acabar el turno porque los estabas leyendo. */
   const leftOpen = new SvelteSet<string>();
+  /** Y las llamadas que se veían desplegadas en ellos (lo último que pidió Claude). */
+  const leftShown = new SvelteSet<string>();
   /** Se abre solo si es del turno en curso; con el interruptor apagado, además, el último del turno
    *  o uno con algo en marcha. */
   const autoOpen = (i: number, running: boolean) => i > turnStart && (ui.toolsOpen || running || i === lastTools);
@@ -369,9 +388,14 @@
   /** Llamadas desplegadas del todo: entrada y salida completas. */
   const full = new SvelteSet<string>();
   /** Lo que hizo la llamada, debajo de su línea: con el interruptor encendido, siempre; apagado,
-   *  mientras está en marcha, en un grupo que has abierto tú o si la has abierto entera. */
+   *  mientras está en marcha o es lo último que ha pedido Claude, en un grupo que has abierto tú o
+   *  si la has abierto entera. */
   const bodyOpen = (t: { item: ToolItem; result?: ResultItem }, gid: string) =>
-    ui.toolsOpen || full.has(t.item.id) || manual.get(gid) === true || (working && !t.result);
+    ui.toolsOpen ||
+    full.has(t.item.id) ||
+    manual.get(gid) === true ||
+    leftShown.has(t.item.id) ||
+    (working && (!t.result || lastCalls.has(t.item.id)));
   /** `data-toggle`: «g:<id>» un grupo (abierto o no, como se ve), «t:<id>» una llamada. */
   function toggle(key: string, open: boolean) {
     const id = key.slice(2);
@@ -389,6 +413,7 @@
         for (const r of rows)
           if (r.t === 'tools' && !manual.has(r.tools[0].item.id) && autoOpen(r.i, r.tools.some((t) => !t.result)))
             leftOpen.add(r.tools[0].item.id);
+        for (const id of lastCalls) leftShown.add(id);
       });
     wasWorking = w;
   });
