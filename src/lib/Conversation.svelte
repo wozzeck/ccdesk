@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
   import { api, errText, type Item, type SessionView, type TranscriptAppend } from './api';
   import Spinner from './Spinner.svelte';
@@ -36,12 +36,25 @@
   $effect(() => {
     const id = session.key + '|' + session.sid;
     if (id !== loadedId) {
+      // Otra sesión: lo de la anterior se quita ya, sin esperar a que llegue lo de ésta.
+      if (session.key !== untrack(() => shownKey)) clear();
       loadedId = id;
       load(session.key);
     }
   });
 
+  function clear() {
+    items = [];
+    startIndex = 0;
+    empty = false;
+    path = '';
+    shownKey = '';
+  }
+
+  /** La última carga pedida: sólo ella quita el «cargando». */
+  let loadSeq = 0;
   async function load(key: string) {
+    const seq = ++loadSeq;
     loading = true;
     try {
       const r = await api.transcriptOpen(key);
@@ -59,7 +72,7 @@
     } catch (e) {
       onToast(errText(e));
     } finally {
-      loading = false;
+      if (seq === loadSeq) loading = false;
     }
   }
 
@@ -307,6 +320,9 @@
     <div class="conv-inner" bind:this={inner}>
       {#if startIndex > 0}
         <button class="more" onclick={loadMore}>Cargar anteriores ({startIndex})</button>
+      {/if}
+      {#if loading && !items.length && !sending}
+        <div class="empty conv-loading"><Spinner size={16} /></div>
       {/if}
       {#if empty && !loading && !sending}
         <div class="empty">

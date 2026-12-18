@@ -777,6 +777,17 @@ footer {
   text-align: center;
   margin-top: 18vh;
 }
+/* Abrir una conversación suele ser cosa de un momento: el indicador sólo sale si tarda. */
+.conv-loading {
+  display: flex;
+  justify-content: center;
+  animation: appear-late 0.2s ease 0.3s both;
+}
+@keyframes appear-late {
+  from {
+    opacity: 0;
+  }
+}
 .welcome h2 {
   color: var(--text);
 }

@@ -59,6 +59,8 @@ fn main() {
         persist: Mutex::new(persist),
         active: Mutex::new(None),
         tcache: Mutex::new(None),
+        recent: Mutex::new(Vec::new()),
+        opening: std::sync::atomic::AtomicUsize::new(0),
         pty: Mutex::new(None),
         last_snap: Mutex::new(String::new()),
         views: Mutex::new(Vec::new()),

@@ -258,10 +258,92 @@ pub struct Cache {
     pub sid: String,
     pub path: PathBuf,
     offset: u64,
+    /// Items de la conversación desde el número `base` (los anteriores los quitó `compact`).
     pub items: Vec<Item>,
+    /// Byte del transcript donde empieza la línea de cada item de `items`.
+    starts: Vec<u64>,
+    /// Items que `compact` ha quitado de memoria, y byte donde acababan (empieza el primero de
+    /// `items`): `restore` los vuelve a leer.
+    base: usize,
+    base_offset: u64,
     /// Los ficheros de subagentes marcan todas sus líneas como `isSidechain`.
     sidechain: bool,
     pending: Option<Pending>,
+    sizes: Sizes,
+}
+
+/// Cómo se lee: bloque que se lee del fichero de una vez, desde cuántos bytes nuevos se analizan
+/// las líneas en paralelo y en trozos de cuánto. Los tests los achican para pasar por todos los
+/// cortes con ficheros pequeños.
+#[derive(Clone, Copy)]
+struct Sizes {
+    block: u64,
+    parallel_from: usize,
+    chunk: usize,
+}
+const SIZES: Sizes = Sizes { block: 32 << 20, parallel_from: 1 << 20, chunk: 512 << 10 };
+
+/// Una línea del transcript ya analizada: dónde empieza, sus items y su sitio en el árbol.
+struct Line {
+    start: u64,
+    items: Vec<Item>,
+    link: Option<Link>,
+}
+
+/// Analiza las líneas completas de `data`, que empieza en el byte `at` del transcript `path`.
+fn parse_chunk(data: &[u8], at: u64, sidechain: bool, path: &str) -> Vec<Line> {
+    let mut out = Vec::new();
+    let mut s = 0;
+    while s < data.len() {
+        let e = data[s..].iter().position(|&b| b == b'\n').map_or(data.len(), |i| s + i);
+        let start = at + s as u64;
+        let line = &data[s..e];
+        s = e + 1;
+        let Ok(text) = std::str::from_utf8(line) else { continue };
+        if text.is_empty() {
+            continue;
+        }
+        let (mut items, link) = parse_line_link(text, sidechain);
+        if items.is_empty() && link.is_none() {
+            continue;
+        }
+        locate_images(&mut items, path, start);
+        out.push(Line { start, items, link });
+    }
+    out
+}
+
+/// `parse_chunk` repartido entre varios hilos cuando hay mucho que leer (abrir una conversación
+/// larga): en trozos que acaban en salto de línea, devueltos en orden.
+fn parse_lines(data: &[u8], at: u64, sidechain: bool, path: &str, sizes: Sizes) -> Vec<Line> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::OnceLock;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(12);
+    if data.len() < sizes.parallel_from || threads < 2 {
+        return parse_chunk(data, at, sidechain, path);
+    }
+    let mut bounds = Vec::new();
+    let mut s = 0;
+    while s < data.len() {
+        let mut e = (s + sizes.chunk).min(data.len());
+        if e < data.len() {
+            e += data[e - 1..].iter().position(|&b| b == b'\n').unwrap_or(data.len() - e);
+        }
+        bounds.push((s, e));
+        s = e;
+    }
+    let next = AtomicUsize::new(0);
+    let slots: Vec<OnceLock<Vec<Line>>> = bounds.iter().map(|_| OnceLock::new()).collect();
+    std::thread::scope(|sc| {
+        for _ in 0..threads.min(bounds.len()) {
+            sc.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&(s, e)) = bounds.get(i) else { break };
+                let _ = slots[i].set(parse_chunk(&data[s..e], at + s as u64, sidechain, path));
+            });
+        }
+    });
+    slots.into_iter().flat_map(|c| c.into_inner().unwrap_or_default()).collect()
 }
 
 impl Cache {
@@ -270,17 +352,98 @@ impl Cache {
     }
 
     pub fn open_opts(key: &str, sid: &str, path: &Path, sidechain: bool) -> std::io::Result<Cache> {
-        let mut c = Cache {
-            key: key.to_string(),
-            sid: sid.to_string(),
+        let mut c = Cache { key: key.to_string(), sid: sid.to_string(), ..Cache::empty(path, sidechain) };
+        c.refresh()?;
+        Ok(c)
+    }
+
+    /// Items de toda la conversación (también los que `compact` quitó de memoria).
+    pub fn total(&self) -> usize {
+        self.base + self.items.len()
+    }
+
+    /// Número del primer item de `items`.
+    pub fn base(&self) -> usize {
+        self.base
+    }
+
+    /// Los items `from..to` (números de toda la conversación); si alguno se quitó de memoria, antes
+    /// se vuelve a leer (`restore`).
+    pub fn range(&mut self, from: usize, to: usize) -> std::io::Result<&[Item]> {
+        if from < self.base {
+            self.restore()?;
+        }
+        let to = to.min(self.total()).max(self.base);
+        let from = from.clamp(self.base, to);
+        Ok(&self.items[from - self.base..to - self.base])
+    }
+
+    /// Deja en memoria sólo los últimos `keep` items (o alguno más, para empezar en el primero de su
+    /// línea). Una conversación que no está a la vista ocupa así poco, y al volver a ella sólo hay
+    /// que leer lo nuevo.
+    pub fn compact(&mut self, keep: usize) {
+        let keep = keep.max(1);
+        if self.items.len() <= keep {
+            return;
+        }
+        let mut i = self.items.len() - keep;
+        while i > 0 && self.starts[i - 1] == self.starts[i] {
+            i -= 1;
+        }
+        if i == 0 {
+            return;
+        }
+        self.base += i;
+        self.base_offset = self.starts[i];
+        self.items.drain(..i);
+        self.starts.drain(..i);
+        self.items.shrink_to_fit();
+        self.starts.shrink_to_fit();
+    }
+
+    /// Vuelve a leer lo que quitó `compact`: las líneas anteriores a `base_offset`, que dan los
+    /// mismos items que la primera vez. Si no (el fichero se ha reescrito), se lee entero de nuevo.
+    pub fn restore(&mut self) -> std::io::Result<()> {
+        if self.base == 0 {
+            return Ok(());
+        }
+        let mut pre = Cache { sizes: self.sizes, ..Cache::empty(&self.path, self.sidechain) };
+        pre.read_to(self.base_offset)?;
+        if pre.items.len() != self.base || pre.offset != self.base_offset {
+            self.reset();
+            self.refresh()?;
+            return Ok(());
+        }
+        pre.items.append(&mut self.items);
+        pre.starts.append(&mut self.starts);
+        self.items = pre.items;
+        self.starts = pre.starts;
+        self.base = 0;
+        self.base_offset = 0;
+        Ok(())
+    }
+
+    /// Vuelve a empezar desde el principio del fichero (se ha reescrito).
+    fn reset(&mut self) {
+        let key = std::mem::take(&mut self.key);
+        let sid = std::mem::take(&mut self.sid);
+        *self = Cache { key, sid, sizes: self.sizes, ..Cache::empty(&self.path, self.sidechain) };
+    }
+
+    fn empty(path: &Path, sidechain: bool) -> Cache {
+        Cache {
+            key: String::new(),
+            sid: String::new(),
             path: path.to_path_buf(),
             offset: 0,
             items: Vec::new(),
+            starts: Vec::new(),
+            base: 0,
+            base_offset: 0,
             sidechain,
             pending: None,
-        };
-        c.refresh()?;
-        Ok(c)
+            sizes: SIZES,
+        }
     }
 
     /// Sigue el árbol para ver si tu último mensaje se quedó fuera: si, sin respuesta de Claude, la
@@ -305,7 +468,7 @@ impl Cache {
         }
         if l.kind == "user" {
             if let Some(k) = items.iter().position(|it| matches!(it, Item::User { mid_turn: false, .. })) {
-                let index = self.items.len() + usize::from(mark.is_some()) + k;
+                let index = self.total() + usize::from(mark.is_some()) + k;
                 self.pending = Some(Pending { uuid: l.uuid.clone(), parent: l.parent.clone(), index, desc: Vec::new() });
             }
         }
@@ -313,47 +476,62 @@ impl Cache {
     }
 
     /// Lee las líneas completas nuevas desde el último offset y las añade a `items`; devuelve
-    /// cuántos items nuevos hay (están al final de `items`). Línea a línea: los transcripts grandes
-    /// (100 MB) no se cargan enteros en memoria.
+    /// cuántos items nuevos hay (están al final de `items`).
     pub fn refresh(&mut self) -> std::io::Result<usize> {
         let len = std::fs::metadata(&self.path)?.len();
         if len < self.offset {
-            self.offset = 0;
-            self.items.clear();
-            self.pending = None;
+            self.reset();
         }
         if len == self.offset {
             return Ok(0);
         }
-        let mut f = BufReader::with_capacity(1 << 20, File::open(&self.path)?);
-        f.seek(SeekFrom::Start(self.offset))?;
+        let before = self.items.len();
+        self.read_to(len)?;
+        Ok(self.items.len() - before)
+    }
+
+    /// Añade los items de las líneas completas entre `offset` y el byte `end`. Por bloques: los
+    /// transcripts grandes (cientos de MB) no se cargan enteros en memoria. Una línea a medio
+    /// escribir al final se leerá en el próximo refresco.
+    fn read_to(&mut self, end: u64) -> std::io::Result<()> {
         // Nota: el JSONL es un árbol (parentUuid), pero no se filtra por rama: con llamadas a
         // herramientas en paralelo cada resultado cuelga de su llamada y sólo el último sigue la
         // cadena, así que seguirla desde la hoja escondería resultados válidos.
+        let mut f = File::open(&self.path)?;
+        f.seek(SeekFrom::Start(self.offset))?;
         let path = self.path.to_string_lossy().into_owned();
-        let before = self.items.len();
-        let mut buf = Vec::new();
+        // Lo leído que aún no se ha analizado (empieza en `offset`): el resto de una línea partida.
+        let mut buf: Vec<u8> = Vec::new();
         loop {
-            buf.clear();
-            let n = f.read_until(b'\n', &mut buf)?;
-            if n == 0 || buf.last() != Some(&b'\n') {
-                break; // fin, o línea a medio escribir: se leerá en el próximo refresco
+            let left = end.saturating_sub(self.offset + buf.len() as u64);
+            if left == 0 {
+                break;
             }
-            let start = self.offset;
-            self.offset += n as u64;
-            if let Ok(s) = std::str::from_utf8(&buf[..n - 1]) {
-                if s.is_empty() {
-                    continue;
-                }
-                let (mut items, link) = parse_line_link(s, self.sidechain);
-                locate_images(&mut items, &path, start);
-                if let Some(mark) = link.and_then(|l| self.follow(&l, &items)) {
-                    self.items.push(mark);
-                }
-                self.items.extend(items);
+            let want = left.min(self.sizes.block);
+            let got = (&mut f).take(want).read_to_end(&mut buf)? as u64;
+            if let Some(last) = buf.iter().rposition(|&b| b == b'\n') {
+                let lines = parse_lines(&buf[..=last], self.offset, self.sidechain, &path, self.sizes);
+                self.add(lines);
+                self.offset += last as u64 + 1;
+                buf.drain(..=last);
+            }
+            if got < want {
+                break; // el fichero acaba antes (ha encogido entretanto)
             }
         }
-        Ok(self.items.len() - before)
+        Ok(())
+    }
+
+    /// Añade en orden las líneas analizadas, con la marca de lo retirado (`follow`) delante.
+    fn add(&mut self, lines: Vec<Line>) {
+        for l in lines {
+            if let Some(mark) = l.link.as_ref().and_then(|k| self.follow(k, &l.items)) {
+                self.items.push(mark);
+                self.starts.push(l.start);
+            }
+            self.starts.extend(std::iter::repeat_n(l.start, l.items.len()));
+            self.items.extend(l.items);
+        }
     }
 }
 
@@ -1284,6 +1462,152 @@ pub fn strip_ansi(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lectura de antes, línea a línea y sin hilos: la referencia de la de ahora.
+    fn reference(path: &Path) -> Vec<Item> {
+        let mut c = Cache::empty(path, false);
+        let mut f = BufReader::new(File::open(path).unwrap());
+        let p = path.to_string_lossy().into_owned();
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let n = f.read_until(b'\n', &mut buf).unwrap();
+            if n == 0 || buf.last() != Some(&b'\n') {
+                break;
+            }
+            let start = c.offset;
+            c.offset += n as u64;
+            if let Ok(s) = std::str::from_utf8(&buf[..n - 1]) {
+                if s.is_empty() {
+                    continue;
+                }
+                let (mut items, link) = parse_line_link(s, false);
+                locate_images(&mut items, &p, start);
+                if let Some(mark) = link.and_then(|l| c.follow(&l, &items)) {
+                    c.items.push(mark);
+                }
+                c.items.extend(items);
+            }
+        }
+        c.items
+    }
+
+    fn json(items: &[Item]) -> Vec<String> {
+        items.iter().map(|it| serde_json::to_string(it).unwrap()).collect()
+    }
+
+    /// Por bloques y en paralelo sale lo mismo que línea a línea; también recortada (lo que deja de
+    /// verse), al seguir leyendo después (con números de toda la conversación) y al recuperar lo
+    /// recortado.
+    #[test]
+    fn blocks_threads_compact_restore() {
+        use std::io::Write;
+        let d = std::env::temp_dir().join(format!("ccdesk-blocks-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("t.jsonl");
+        let user = |u: &str, parent: &str, text: &str| {
+            format!(r#"{{"parentUuid":"{parent}","isSidechain":false,"type":"user","message":{{"role":"user","content":"{text}"}},"uuid":"{u}","timestamp":"2026-12-18T10:00:00.000Z"}}"#)
+        };
+        let asst = |u: &str, parent: &str, text: &str| {
+            format!(r#"{{"parentUuid":"{parent}","isSidechain":false,"type":"assistant","message":{{"id":"m{u}","role":"assistant","content":[{{"type":"text","text":"{text}"}}]}},"uuid":"{u}","timestamp":"2026-12-18T10:00:01.000Z"}}"#)
+        };
+        let img = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]}]}}"#;
+        let aux = r#"{"type":"file-history-snapshot","messageId":"x","snapshot":{}}"#;
+        let mut lines = Vec::new();
+        let mut last = "root".to_string();
+        for i in 0..300 {
+            let (u, a) = (format!("u{i}"), format!("a{i}"));
+            lines.push(user(&u, &last, &format!("mensaje {i}")));
+            // De vez en cuando una respuesta más larga que un bloque.
+            let text = if i % 97 == 5 { "x".repeat(9000) } else { format!("respuesta {i}") };
+            lines.push(asst(&a, &u, &text));
+            if i % 7 == 0 {
+                lines.push(img.to_string());
+            }
+            if i % 5 == 0 {
+                lines.push(aux.to_string());
+                lines.push(String::new());
+            }
+            last = a;
+        }
+        // Un mensaje que se interrumpe, y detrás respuestas de otra rama (no lo contestan).
+        lines.push(user("x", &last, "interrumpido"));
+        for i in 0..40 {
+            lines.push(asst(&format!("o{i}"), "otra", "de otra rama"));
+        }
+        std::fs::write(&p, lines.join("\n") + "\n").unwrap();
+
+        let small = Sizes { block: 4099, parallel_from: 1, chunk: 700 };
+        let open = |sizes: Sizes| {
+            let mut c = Cache { sizes, ..Cache::empty(&p, false) };
+            c.refresh().unwrap();
+            c
+        };
+        let want = json(&reference(&p));
+        assert!(want.len() > 600);
+        assert_eq!(json(&open(SIZES).items), want);
+        assert_eq!(json(&open(small).items), want);
+
+        // Recortada: el mensaje interrumpido queda en lo recortado.
+        let mut c = open(small);
+        c.compact(30);
+        assert!(c.base() > 0 && c.items.len() >= 30);
+        assert_eq!(c.total(), want.len());
+        assert_eq!(json(&c.items), want[c.base()..]);
+        // Llega el que lo sustituye (su marca apunta a lo recortado) y media línea más.
+        let reply = asst("z", "y", "vale");
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        write!(f, "{}\n{}", user("y", &last, "otra vez"), &reply[..50]).unwrap();
+        drop(f);
+        c.refresh().unwrap();
+        let want = json(&reference(&p));
+        assert_eq!(c.total(), want.len());
+        assert_eq!(json(&c.items), want[c.base()..]);
+        assert!(c.items.iter().any(|it| matches!(it, Item::Withdrawn { of, .. } if *of < c.base())));
+        // La línea se completa; al pedir lo recortado se vuelve a leer y queda todo.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        writeln!(f, "{}", &reply[50..]).unwrap();
+        drop(f);
+        c.refresh().unwrap();
+        let want = json(&reference(&p));
+        assert_eq!(json(c.range(want.len() - 5, want.len()).unwrap()), want[want.len() - 5..]);
+        assert!(c.base() > 0);
+        assert_eq!(json(c.range(0, usize::MAX).unwrap()), want);
+        assert_eq!(c.base(), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Transcripts de verdad (CCDESK_TRANSCRIPTS=ruta[:ruta…]): salen igual que línea a línea, y
+    /// recortados y recuperados también. Dice cuánto tarda cada lectura.
+    #[test]
+    #[ignore]
+    fn real_transcripts() {
+        use std::time::Instant;
+        for p in std::env::var("CCDESK_TRANSCRIPTS").unwrap().split(':') {
+            let path = Path::new(p);
+            let t = Instant::now();
+            let want = json(&reference(path));
+            let old = t.elapsed();
+            let t = Instant::now();
+            let mut c = Cache::open("k", "s", path).unwrap();
+            let new = t.elapsed();
+            // Si la sesión está viva, entretanto puede haber crecido.
+            assert_eq!(json(&c.items)[..want.len()], want, "{p}");
+            c.compact(700);
+            let t = Instant::now();
+            c.refresh().unwrap();
+            let again = t.elapsed();
+            let t = Instant::now();
+            let all = json(c.range(0, usize::MAX).unwrap());
+            let back = t.elapsed();
+            assert_eq!(all[..want.len()], want, "{p}");
+            eprintln!(
+                "{:.0} MB, {} items: línea a línea {old:.2?}, ahora {new:.2?}; volver a ella {again:.2?}; recuperar lo recortado {back:.2?}",
+                std::fs::metadata(path).unwrap().len() as f64 / 1048576.0,
+                want.len()
+            );
+        }
+    }
 
     #[test]
     fn screenshot_files() {

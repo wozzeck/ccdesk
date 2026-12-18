@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::ipc::Channel;
@@ -22,6 +23,13 @@ pub struct Core {
     pub persist: Mutex<Persist>,
     pub active: Mutex<Option<String>>,
     pub tcache: Mutex<Option<Cache>>,
+    /// Conversaciones de las últimas sesiones abiertas (la más reciente primero), recortadas a lo
+    /// último (`Cache::compact`): volver a una sólo lee lo que se ha añadido a su transcript.
+    pub recent: Mutex<Vec<Cache>>,
+    /// Aperturas de conversación en curso (`transcript_open`). Mientras tanto no hay caché de la
+    /// sesión activa, pero el sondeo no debe avisar de que tiene transcript: la interfaz la pediría
+    /// otra vez.
+    pub opening: AtomicUsize,
     pub pty: Mutex<Option<Pty>>,
     pub last_snap: Mutex<String>,
     pub views: Mutex<Vec<SessionView>>,
@@ -1589,17 +1597,52 @@ pub async fn snapshot_now(core: State<'_, Shared>) -> Result<Snapshot, String> {
     Ok(build(&core))
 }
 
+/// Conversaciones que se guardan recortadas además de la abierta, y cuántos items se quedan de
+/// cada una: los que pide la interfaz al abrirla (400) y los 300 de «Cargar anteriores».
+const RECENT: usize = 12;
+const KEEP: usize = 700;
+
+/// La conversación que deja de estar a la vista pasa, recortada, a las recientes.
+fn shelve(core: &Core, mut c: Cache) {
+    c.compact(KEEP);
+    let mut r = core.recent.lock().unwrap();
+    r.retain(|x| x.key != c.key);
+    r.insert(0, c);
+    r.truncate(RECENT);
+}
+
+/// Mientras vive, el sondeo sabe que se está abriendo una conversación.
+struct Opening<'a>(&'a AtomicUsize);
+impl<'a> Opening<'a> {
+    fn new(n: &'a AtomicUsize) -> Self {
+        n.fetch_add(1, Ordering::SeqCst);
+        Opening(n)
+    }
+}
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 #[tauri::command]
 pub async fn transcript_open(
     core: State<'_, Shared>,
     key: Option<String>,
 ) -> Result<Option<TranscriptInit>, String> {
     *core.active.lock().unwrap() = key.clone();
+    let _opening = Opening::new(&core.opening);
+    let prev = core.tcache.lock().unwrap().take();
     let Some(key) = key else {
-        *core.tcache.lock().unwrap() = None;
+        if let Some(c) = prev {
+            shelve(&core, c);
+        }
         return Ok(None);
     };
     let Some(v) = find_view(&core, &key) else {
+        if let Some(c) = prev {
+            shelve(&core, c);
+        }
         return Err("Sesión desconocida".into());
     };
     {
@@ -1610,36 +1653,65 @@ pub async fn transcript_open(
             state::save(&p);
         }
     }
-    let Some(path) = transcript_of(&v.sid, &v.cwd) else {
-        *core.tcache.lock().unwrap() = None;
+    let path = transcript_of(&v.sid, &v.cwd);
+    // La que ya estaba abierta (otra vez la misma) o una reciente: sólo se lee lo nuevo.
+    let same = |c: &Cache| c.key == key && c.sid == v.sid && path.as_deref() == Some(c.path.as_path());
+    let mut kept = None;
+    if let Some(c) = prev {
+        if same(&c) {
+            kept = Some(c);
+        } else {
+            shelve(&core, c);
+        }
+    }
+    if kept.is_none() {
+        let mut r = core.recent.lock().unwrap();
+        if let Some(i) = r.iter().position(|c| c.key == key) {
+            kept = Some(r.remove(i)).filter(|c| same(c));
+        }
+    }
+    let Some(path) = path else {
         return Ok(None);
     };
-    let cache = Cache::open(&key, &v.sid, &path).map_err(|e| e.to_string())?;
-    let total = cache.items.len();
-    let start = total.saturating_sub(400);
-    let init = TranscriptInit {
-        key,
-        sid: v.sid,
-        path: path.to_string_lossy().into_owned(),
-        start_index: start,
-        total,
-        items: cache.items[start..].to_vec(),
+    let mut cache = match kept {
+        Some(mut c) => {
+            c.refresh().map_err(|e| e.to_string())?;
+            c
+        }
+        None => Cache::open(&key, &v.sid, &path).map_err(|e| e.to_string())?,
     };
-    *core.tcache.lock().unwrap() = Some(cache);
+    let total = cache.total();
+    let start = total.saturating_sub(400).max(cache.base());
+    let items = cache.range(start, total).map_err(|e| e.to_string())?.to_vec();
+    let init = TranscriptInit { key, sid: v.sid, path: path.to_string_lossy().into_owned(), start_index: start, total, items };
+    // Si entretanto se ha pedido otra, ésta se guarda con las recientes.
+    if core.active.lock().unwrap().as_deref() == Some(init.key.as_str()) {
+        let old = core.tcache.lock().unwrap().replace(cache);
+        if let Some(c) = old.filter(|c| c.key != init.key) {
+            shelve(&core, c);
+        }
+    } else {
+        shelve(&core, cache);
+    }
     core.agents.lock().unwrap().clear();
     Ok(Some(init))
 }
 
 #[tauri::command]
-pub fn transcript_before(core: State<'_, Shared>, key: String, before: usize, count: usize) -> Vec<Item> {
-    let tc = core.tcache.lock().unwrap();
-    match tc.as_ref() {
+pub async fn transcript_before(
+    core: State<'_, Shared>,
+    key: String,
+    before: usize,
+    count: usize,
+) -> Result<Vec<Item>, String> {
+    let mut tc = core.tcache.lock().unwrap();
+    Ok(match tc.as_mut() {
         Some(c) if c.key == key => {
-            let end = before.min(c.items.len());
-            c.items[end.saturating_sub(count)..end].to_vec()
+            let end = before.min(c.total());
+            c.range(end.saturating_sub(count), end).map(<[Item]>::to_vec).unwrap_or_default()
         }
         _ => vec![],
-    }
+    })
 }
 
 /// Selector de carpetas del sistema (GTK) de la sesión nueva: empieza en `start` si es una
@@ -2069,9 +2141,9 @@ pub async fn transcript_find(
     query: String,
     before: usize,
 ) -> Result<Vec<crate::search::Found>, String> {
-    let tc = core.tcache.lock().unwrap();
-    Ok(match tc.as_ref() {
-        Some(c) if c.key == key => crate::search::find_items(&c.items[..before.min(c.items.len())], &query),
+    let mut tc = core.tcache.lock().unwrap();
+    Ok(match tc.as_mut().filter(|c| c.key == key).map(|c| c.range(0, before)) {
+        Some(Ok(items)) => crate::search::find_items(items, &query),
         _ => vec![],
     })
 }
@@ -2080,8 +2152,11 @@ pub async fn transcript_find(
 /// (`search::locate`): al pulsarlo, la conversación va ahí.
 #[tauri::command]
 pub async fn transcript_locate(core: State<'_, Shared>, key: String, query: String) -> Result<Option<usize>, String> {
-    let tc = core.tcache.lock().unwrap();
-    Ok(tc.as_ref().filter(|c| c.key == key).and_then(|c| crate::search::locate(&c.items, &query)))
+    let mut tc = core.tcache.lock().unwrap();
+    Ok(match tc.as_mut().filter(|c| c.key == key).map(|c| c.range(0, usize::MAX)) {
+        Some(Ok(items)) => crate::search::locate(items, &query),
+        _ => None,
+    })
 }
 
 /// Sesiones cuya conversación contiene el texto (sobre el índice, que un hilo pone al día cada 10 s).
@@ -3510,9 +3585,9 @@ fn poll_transcript(app: &AppHandle, core: &Core, tick: u64) {
             let mut payload = None;
             if let Ok(n) = c.refresh() {
                 if n > 0 {
-                    let start = c.items.len() - n;
+                    let new = c.items.len() - n;
                     payload = Some(json!({
-                        "key": c.key, "path": c.path, "startIndex": start, "items": c.items[start..]
+                        "key": c.key, "path": c.path, "startIndex": c.base() + new, "items": c.items[new..]
                     }));
                 }
             }
@@ -3528,7 +3603,7 @@ fn poll_transcript(app: &AppHandle, core: &Core, tick: u64) {
         }
         _ => {
             drop(tc);
-            if !tick.is_multiple_of(5) {
+            if !tick.is_multiple_of(5) || core.opening.load(Ordering::SeqCst) > 0 {
                 return;
             }
             if let Some((sid, cwd)) = view_sid() {
