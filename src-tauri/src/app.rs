@@ -2296,6 +2296,12 @@ fn clear_for_command(t: &Tmux, h: &Host) -> Result<(), String> {
     }
 }
 
+/// ¿Está abierto el selector que lleva la cabecera `marker`? Su pie («… · Enter to save · Esc to
+/// cancel», en minúsculas en la 2.1.341) queda debajo de ella.
+fn picker_open(screen: &str, marker: &str) -> bool {
+    screen.rfind(marker).is_some_and(|i| screen[i..].to_lowercase().contains("esc to cancel"))
+}
+
 /// Abre un selector (`/model`, `/effort`) y espera a que aparezca.
 fn open_picker(t: &Tmux, h: &Host, cmd: &str, marker: &str) -> Result<String, String> {
     clear_for_command(t, h)?;
@@ -2305,7 +2311,7 @@ fn open_picker(t: &Tmux, h: &Host, cmd: &str, marker: &str) -> Result<String, St
     for _ in 0..20 {
         std::thread::sleep(Duration::from_millis(120));
         if let Some(sc) = t.capture(h) {
-            if sc.contains(marker) && sc.contains("Esc to cancel") {
+            if picker_open(&sc, marker) {
                 return Ok(sc);
             }
         }
@@ -2355,10 +2361,20 @@ fn read_model_list(t: &Tmux, h: &Host, first: &str) -> Vec<ModelOpt> {
         cur
     };
     let start = take(first);
-    let (mut dir, mut prev) = ("Down", start);
+    let (mut dir, mut prev, mut unnumbered) = ("Down", start, 0);
     for _ in 0..80 {
         let cur = take(&step_and_capture(t, h, dir));
-        if cur.is_none() || (dir == "Down" && cur == start) {
+        if cur.is_none() {
+            // Fila sin número («▸ More models», tras la última): se pasa de largo. Más de dos
+            // seguidas ya no es eso (se ha cerrado el selector).
+            unnumbered += 1;
+            if unnumbered > 2 {
+                break;
+            }
+            continue;
+        }
+        unnumbered = 0;
+        if dir == "Down" && cur == start {
             break;
         }
         if cur == prev {
@@ -2381,6 +2397,11 @@ const PROBE_SESSION: &str = "ccdesk-sonda";
 /// de en una conversación: abrirlo allí la deja con un «Kept model as …» que también le llega a
 /// Claude. Su transcript se borra al acabar.
 fn probe_models(t: &Tmux, claude: &Path) -> Result<Vec<ModelOpt>, String> {
+    in_probe(t, claude, probe_read)
+}
+
+/// Arranca ese Claude Code oculto, hace `f` con él y lo cierra borrando lo que deja.
+fn in_probe<R>(t: &Tmux, claude: &Path, f: impl FnOnce(&Tmux, &Host) -> Result<R, String>) -> Result<R, String> {
     let dir = paths::probe_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let dir_s = dir.to_string_lossy().into_owned();
@@ -2400,7 +2421,7 @@ fn probe_models(t: &Tmux, claude: &Path) -> Result<Vec<ModelOpt>, String> {
     .collect();
     let h = t.spawn_hidden(PROBE_SESSION, &dir_s, &argv)?;
     let pid = t.pane_pid(&h);
-    let res = probe_read(t, &h);
+    let res = f(t, &h);
     let _ = t.kill(&h);
     if let Some(pid) = pid {
         // Que termine de escribir antes de borrar lo que deja.
@@ -2419,8 +2440,21 @@ fn probe_models(t: &Tmux, claude: &Path) -> Result<Vec<ModelOpt>, String> {
 }
 
 fn probe_read(t: &Tmux, h: &Host) -> Result<Vec<ModelOpt>, String> {
+    probe_ready(t, h)?;
+    let first = open_picker(t, h, "/model", "Select model")?;
+    let list = read_model_list(t, h, &first);
+    let _ = t.send_keys(h, &["Escape"]);
+    if list.is_empty() {
+        Err("No he podido leer el selector de modelos".into())
+    } else {
+        Ok(list)
+    }
+}
+
+/// Espera a que el Claude Code oculto acepte órdenes. La primera vez pregunta si se confía en la
+/// carpeta (Intro = sí, la opción marcada).
+fn probe_ready(t: &Tmux, h: &Host) -> Result<(), String> {
     let t0 = Instant::now();
-    // La primera vez pregunta si se confía en la carpeta (Intro = sí, la opción marcada).
     loop {
         std::thread::sleep(Duration::from_millis(200));
         let Some(sc) = t.capture(h) else {
@@ -2438,14 +2472,7 @@ fn probe_read(t: &Tmux, h: &Host) -> Result<Vec<ModelOpt>, String> {
         }
     }
     std::thread::sleep(Duration::from_millis(300));
-    let first = open_picker(t, h, "/model", "Select model")?;
-    let list = read_model_list(t, h, &first);
-    let _ = t.send_keys(h, &["Escape"]);
-    if list.is_empty() {
-        Err("No he podido leer el selector de modelos".into())
-    } else {
-        Ok(list)
-    }
+    Ok(())
 }
 
 /// Versión de Claude Code que arrancan las sesiones nuevas: el nombre del binario al que lleva el
@@ -2676,7 +2703,7 @@ fn apply_pending(core: &Core, key: &str, auto: bool) -> Applied {
         }
     }
     if let Some(e) = &p.effort {
-        let res = set_effort_in(core, &h, e);
+        let res = set_effort_in(&core.tmux, &h, e);
         unqueue(core, key, |q| {
             if q.effort.as_ref() == Some(e) {
                 q.effort = None;
@@ -2767,14 +2794,30 @@ fn pending_tick(app: &AppHandle, core: &Shared, snap: &Snapshot, idle_since: &mu
 /// etiqueta: una sesión que siga con una versión anterior de Claude Code puede tener otra lista.
 /// `n` (su posición en la lista leída) da el sentido más corto.
 fn set_model_in(core: &Core, h: &Host, n: u32, label: &str) -> Result<(), String> {
-    let t = &core.tmux;
-    let mut sc = open_picker(t, h, "/model", "Select model")?;
     let known = core.opts.lock().unwrap().models.as_ref().map_or(0, |(_, m)| m.len());
+    pick_model(&core.tmux, h, known, n, label)
+}
+
+/// Lo de `set_model_in`, sabiendo cuántos modelos tiene la lista leída (`known`).
+fn pick_model(t: &Tmux, h: &Host, known: usize, n: u32, label: &str) -> Result<(), String> {
+    let mut sc = open_picker(t, h, "/model", "Select model")?;
     let total = known.max(picker_rows(&sc).0.len()).max(1) as i64;
-    let (mut dir, mut prev): (Option<&str>, Option<u32>) = (None, None);
+    let (mut dir, mut prev, mut unnumbered): (Option<&str>, Option<u32>, u32) = (None, None, 0);
     for _ in 0..(total * 2 + 4) {
         let (rows, cur, _) = picker_rows(&sc);
-        let Some(c) = cur else { break };
+        let Some(c) = cur else {
+            // Fila sin número («▸ More models», tras la última): se pasa de largo en el mismo
+            // sentido.
+            unnumbered += 1;
+            match dir {
+                Some(d) if unnumbered <= 2 => {
+                    sc = step_and_capture(t, h, d);
+                    continue;
+                }
+                _ => break,
+            }
+        };
+        unnumbered = 0;
         let hit = if label.is_empty() {
             c == n
         } else {
@@ -2783,7 +2826,7 @@ fn set_model_in(core: &Core, h: &Host, n: u32, label: &str) -> Result<(), String
         if hit {
             t.send_keys(h, &["s"])?;
             std::thread::sleep(Duration::from_millis(400));
-            if t.capture(h).is_some_and(|x| x.contains("Select model")) {
+            if t.capture(h).is_some_and(|x| picker_open(&x, "Select model")) {
                 let _ = t.send_keys(h, &["Escape"]);
                 return Err("El selector no aceptó el cambio".into());
             }
@@ -2842,26 +2885,26 @@ pub async fn session_efforts(core: State<'_, Shared>, key: String) -> Result<Eff
 }
 
 /// Cambia el effort de la sesión: deslizador de `/effort` hasta el nivel y «s».
-fn set_effort_in(core: &Core, h: &Host, effort: &str) -> Result<(), String> {
-    let mut sc = open_picker(&core.tmux, h, "/effort", "Effort")?;
+fn set_effort_in(t: &Tmux, h: &Host, effort: &str) -> Result<(), String> {
+    let mut sc = open_picker(t, h, "/effort", "Effort")?;
     for _ in 0..12 {
         let Some((levels, cur)) = effort_slider(&sc) else { break };
         let Some(target) = levels.iter().position(|l| *l == effort) else {
-            let _ = core.tmux.send_keys(h, &["Escape"]);
+            let _ = t.send_keys(h, &["Escape"]);
             return Err(format!("Claude no ofrece el effort «{effort}» para este modelo"));
         };
         if cur == target {
-            core.tmux.send_keys(h, &["s"])?;
+            t.send_keys(h, &["s"])?;
             std::thread::sleep(Duration::from_millis(400));
-            if core.tmux.capture(h).is_some_and(|x| x.contains("Esc to cancel")) {
-                let _ = core.tmux.send_keys(h, &["Escape"]);
+            if t.capture(h).is_some_and(|x| picker_open(&x, "Effort")) {
+                let _ = t.send_keys(h, &["Escape"]);
                 return Err("El selector no aceptó el cambio".into());
             }
             return Ok(());
         }
-        sc = step_and_capture(&core.tmux, h, if target > cur { "Right" } else { "Left" });
+        sc = step_and_capture(t, h, if target > cur { "Right" } else { "Left" });
     }
-    let _ = core.tmux.send_keys(h, &["Escape"]);
+    let _ = t.send_keys(h, &["Escape"]);
     Err("No he podido mover el deslizador de effort".into())
 }
 
@@ -3734,6 +3777,24 @@ mod tests {
         assert_eq!(cur, Some(1));
         // Sin cabecera a la vista (no debería pasar), «0.9» tampoco cuenta como fila.
         assert!(super::picker_rows("  0.9 → Oficina\n").0.is_empty());
+        // Con el cursor en «▸ More models», tras la última fila, no hay cursor en una numerada.
+        let sc = "  Select model\n    4.  Sonnet 5.5             Most efficient for simpler tasks\n    5.  Haiku 5.5              Fastest for quick answers\n  ❯ ▸   More models\n  ↑/↓ to navigate · enter to expand · esc to cancel\n";
+        let (rows, cur, _) = super::picker_rows(sc);
+        assert_eq!(rows.iter().map(|r| r.n).collect::<Vec<_>>(), vec![4, 5]);
+        assert_eq!(cur, None);
+    }
+
+    #[test]
+    fn picker_open_footer() {
+        use super::picker_open;
+        let rows = "  Select model\n  ❯ 2.  Opus 5.5 ✔             For complex work and everyday tasks\n    ▸   More models\n  ◉ xHigh effort ←/→ to adjust\n";
+        // El pie, con mayúsculas en la 2.1.339 y en minúsculas en la 2.1.341.
+        assert!(picker_open(&format!("{rows}  ↑/↓ to navigate · s to use this session only · Enter to save · Esc to cancel\n"), "Select model"));
+        assert!(picker_open(&format!("{rows}  ↑/↓ to navigate · s to use this session only · enter to save · esc to cancel\n"), "Select model"));
+        assert!(picker_open("  Effort\n   ──────▲───\n   low  medium  high\n  ←/→ to adjust · s to use this session only · enter to save · esc to cancel\n", "Effort"));
+        // A medio pintar, todavía sin pie, aunque la conversación de encima diga «esc to cancel».
+        assert!(!picker_open(rows, "Select model"));
+        assert!(!picker_open(&format!("  pulsa esc to cancel\n{rows}"), "Select model"));
     }
 
     #[test]
@@ -3791,6 +3852,37 @@ mod tests {
             }
         }
         assert_eq!(stale, 0, "la sesión oculta sigue viva");
+    }
+
+    /// Prueba real de los cambios de modelo y de effort con la «s» de sus selectores (sólo para
+    /// esa sesión); el de modelo, también dando la vuelta por «▸ More models»
+    /// (`cargo test -- --ignored cambio_modelo`).
+    #[test]
+    #[ignore]
+    fn cambio_modelo() {
+        let t = crate::tmux::Tmux::new(crate::paths::tmux_conf(), "claude");
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(300));
+        let seen = super::in_probe(&t, &crate::paths::claude_bin(), |t, h| {
+            super::probe_ready(t, h)?;
+            let mut seen = Vec::new();
+            // A Haiku 5.5, la última fila, y de ahí hacia abajo a Opus 5.5: pasa por «More models».
+            for (n, label) in [(5, "Haiku 5.5"), (2, "Opus 5.5")] {
+                super::pick_model(t, h, 5, n, label)?;
+                pause();
+                seen.push(t.capture(h).unwrap_or_default());
+            }
+            super::set_effort_in(t, h, "high")?;
+            pause();
+            seen.push(t.capture(h).unwrap_or_default());
+            Ok(seen)
+        })
+        .expect("cambio de modelo");
+        for (sc, label) in seen.iter().zip(["Haiku 5.5", "Opus 5.5"]) {
+            let last = sc.lines().rev().find(|l| l.contains("Set model to")).unwrap_or_default();
+            assert!(last.contains(&format!("Set model to {label} for this session only")), "{sc}");
+        }
+        let last = seen[2].lines().rev().find(|l| l.contains("Set effort level to")).unwrap_or_default();
+        assert!(last.contains("Set effort level to high (this session only)"), "{}", seen[2]);
     }
 
     #[test]
