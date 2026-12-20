@@ -44,6 +44,9 @@ pub struct Settings {
     /// Modo de permisos con el que arrancan las sesiones nuevas (`--permission-mode`). Vacío: el
     /// de la configuración de Claude Code.
     pub new_session_mode: String,
+    /// Reanudar solas las sesiones que se quedan paradas por el límite de uso, cuando se
+    /// restablece (si Claude Code no lo ha hecho ya por su cuenta).
+    pub auto_resume: bool,
 }
 
 impl Default for Settings {
@@ -66,6 +69,7 @@ impl Default for Settings {
             show_media: true,
             session_order: "manual".into(),
             new_session_mode: String::new(),
+            auto_resume: true,
         }
     }
 }

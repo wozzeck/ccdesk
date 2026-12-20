@@ -67,6 +67,9 @@ pub struct Core {
     /// Salida de los comandos en marcha que sigue la interfaz (`live_output`): bytes leídos de
     /// cada fichero y saltos de línea vistos en ellos.
     pub live: Mutex<HashMap<PathBuf, (u64, u64)>>,
+    /// Sesiones paradas por el límite de uso que ccdesk reanudará, con el reset (s) tras el que
+    /// lo hará (`resume::tick`).
+    pub resume: Mutex<HashMap<String, u64>>,
 }
 
 /// Cambio de modelo o de effort pedido con la sesión ocupada (trabajando, pidiendo permiso,
@@ -189,6 +192,8 @@ pub struct Snapshot {
     pub quota: Option<Value>,
     /// Cambios de modelo y effort encolados, por sesión.
     pub pending: HashMap<String, Pending>,
+    /// Sesiones paradas por el límite de uso que se reanudarán solas, con su reset (s).
+    pub resume: HashMap<String, u64>,
     pub settings: Settings,
     pub recent_cwds: Vec<String>,
     pub home: String,
@@ -1294,6 +1299,7 @@ pub fn build(core: &Core) -> Snapshot {
         unread,
         quota: account_quota(),
         pending,
+        resume: core.resume.lock().unwrap().clone(),
         settings,
         recent_cwds,
         home: paths::home().to_string_lossy().into_owned(),
@@ -1405,7 +1411,7 @@ fn scan_agents(dir: &std::path::Path) -> Vec<AgentRow> {
     rows
 }
 
-fn host_of(core: &Core, key: &str) -> Option<Host> {
+pub(crate) fn host_of(core: &Core, key: &str) -> Option<Host> {
     let h = core.hosts.lock().unwrap().get(key).cloned();
     h.or_else(|| {
         build(core);
@@ -2185,7 +2191,7 @@ fn note_typing(core: &Core, key: &str) {
     *core.typed.lock().unwrap().entry(key.to_string()).or_default() += 1;
 }
 
-fn type_and_enter(core: &Core, key: &str, h: &Host, text: &str) -> Result<(), String> {
+pub(crate) fn type_and_enter(core: &Core, key: &str, h: &Host, text: &str) -> Result<(), String> {
     let text = text.trim_end_matches(['\n', '\r']);
     if text.trim().is_empty() {
         return Ok(());
@@ -2807,7 +2813,7 @@ fn unqueue(core: &Core, key: &str, f: impl FnOnce(&mut Pending)) {
 
 /// Si la sesión está inactiva ahora mismo según el registro de Claude Code («shell» cuenta, como
 /// en `reg_status`).
-fn idle_now(core: &Core, key: &str) -> bool {
+pub(crate) fn idle_now(core: &Core, key: &str) -> bool {
     let Some(pid) = find_view(core, key).filter(|v| v.managed).and_then(|v| v.pid) else {
         return false;
     };
@@ -2816,7 +2822,7 @@ fn idle_now(core: &Core, key: &str) -> bool {
 
 /// La caja de texto de Claude Code a la vista y sin nada escrito (la sugerencia, atenuada, no
 /// cuenta).
-fn box_empty(t: &Tmux, h: &Host) -> bool {
+pub(crate) fn box_empty(t: &Tmux, h: &Host) -> bool {
     t.capture_ansi(h).as_deref().and_then(typed_rows).is_some_and(|(rows, _)| rows.is_empty())
 }
 
@@ -3763,6 +3769,7 @@ pub fn spawn_poller(app: AppHandle, core: Shared) {
         let mut notifier = crate::notify::Notifier::default();
         let mut idle_since = HashMap::new();
         let mut memstop = MemStop::default();
+        let mut resume = crate::resume::Watch::default();
         loop {
             poll_transcript(&app, &core, tick);
             if tick.is_multiple_of(3) {
@@ -3770,6 +3777,9 @@ pub fn spawn_poller(app: AppHandle, core: Shared) {
                 notifier.observe(&app, &core, &snap);
                 reattach_opened(&core, &snap);
                 pending_tick(&app, &core, &snap, &mut idle_since);
+                if tick % 12 == 9 {
+                    crate::resume::tick(&app, &core, &snap, &mut resume);
+                }
                 if let Ok(s) = serde_json::to_string(&snap) {
                     let mut last = core.last_snap.lock().unwrap();
                     if *last != s {

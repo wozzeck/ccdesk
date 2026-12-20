@@ -499,6 +499,14 @@
           >
         {/if}
         {#if s.notes}<span class="nbadge" title="{s.notes} to-do{s.notes === 1 ? '' : 's'} pendiente{s.notes === 1 ? '' : 's'}">✎{s.notes}</span>{/if}
+        {#if snap.resume?.[s.key]}
+          {@const at = new Date(snap.resume[s.key] * 1000)}
+          <span
+            class="resume"
+            title="Parada por el límite de uso: se reanudará sola cuando se restablezca ({at.toLocaleString()})"
+            >⏸{at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span
+          >
+        {/if}
         {#if s.dupes.length}
           <span class="dupe" title="Abierta también en otro proceso (escriben en el mismo transcript):&#10;{s.dupes.join('\n')}">⚠</span>
         {/if}

@@ -2303,6 +2303,14 @@ details.agent-sec .msg {
   font-size: 10.5px;
   color: var(--accent);
 }
+/* Parada por el límite de uso, a la espera de reanudarse sola. */
+.resume {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--attn);
+  cursor: help;
+  font-variant-numeric: tabular-nums;
+}
 .input-row .stash,
 .input-row .send {
   width: 40px;

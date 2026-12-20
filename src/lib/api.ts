@@ -108,6 +108,8 @@ export interface Settings {
   memstop: boolean;
   /** «Poca»: menos de este % de la RAM disponible. */
   memstopPercent: number;
+  /** Reanudar solas las sesiones paradas por el límite de uso cuando se restablece. */
+  autoResume: boolean;
 }
 
 /** Memoria del sistema y de cada sesión viva (evento `mem`, cada pocos segundos). En bytes. */
@@ -161,6 +163,8 @@ export interface Snapshot {
   quota: { five_hour?: RateWindow; seven_day?: RateWindow } | null;
   /** Cambios de modelo y effort encolados, por sesión. */
   pending: Record<string, PendingChange>;
+  /** Sesiones paradas por el límite de uso que se reanudarán solas, con su reset (s). */
+  resume: Record<string, number>;
   settings: Settings;
   recentCwds: string[];
   home: string;

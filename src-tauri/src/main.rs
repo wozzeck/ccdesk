@@ -4,6 +4,7 @@ mod notify;
 mod paths;
 mod pty;
 mod registry;
+mod resume;
 mod search;
 mod single;
 mod slash;
@@ -79,6 +80,7 @@ fn main() {
         pending: Mutex::new(std::collections::HashMap::new()),
         stopping: Mutex::new(std::collections::HashMap::new()),
         live: Mutex::new(std::collections::HashMap::new()),
+        resume: Mutex::new(std::collections::HashMap::new()),
     });
     let poller_core = core.clone();
 

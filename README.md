@@ -25,6 +25,11 @@ Cliente de escritorio ligero (Tauri v2 + Svelte) para trabajar con varias sesion
 - Avisos: spinner (trabajando), `!` (requiere atención), punto azul (respuesta sin leer) y un
   icono de memoria en las sesiones que ocupan más de 2 GB con sus procesos.
 - Barra inferior: modelo, effort, contexto, coste, cuotas 5h/7d y RAM en uso.
+- **Reanudar tras el límite de uso**: si una sesión se para porque se agotó la cuota (5 h o
+  semanal) y Claude Code no la reanuda por su cuenta (lo hace solo salvo que el reset quede
+  a más de 24 h, choque varias veces o esté desactivado), ccdesk le escribe que siga 3 min
+  después del reset. Mientras espera lleva `⏸HH:MM` en el panel izquierdo. No actúa si se
+  canceló la continuación con Esc ni sobre una caja con texto. Se desactiva en Preferencias.
 - Recuerda tamaño, posición y maximizado de la ventana (se guarda al cambiar, no sólo al cerrar).
 - Sesiones «externas» (claude vivos fuera de ccdesk) en un grupo aparte, sólo lectura.
   **Adoptar** mueve su ventana de tmux a la sesión de ccdesk sin reiniciar el proceso.

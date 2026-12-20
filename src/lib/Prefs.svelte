@@ -184,6 +184,20 @@
           </p>
         </section>
 
+        <section class="pgroup" aria-labelledby="pg6">
+          <div class="pgroup-title" id="pg6">Límite de uso</div>
+          <label class="row">
+            <input type="checkbox" bind:checked={draft.autoResume} />
+            Reanudar solas las sesiones que se paran por el límite de uso
+          </label>
+          <p class="hint">
+            Cuando se restablece la cuota (de 5 h o semanal), ccdesk escribe en la sesión que siga con lo
+            que estaba haciendo. Espera 3 min por si Claude Code continúa por su cuenta, y no lo hace si
+            cancelaste esa continuación con Esc ni si hay algo escrito en la caja. La sesión lleva ⏸ con la
+            hora mientras espera.
+          </p>
+        </section>
+
         <section class="pgroup" aria-labelledby="pg2">
           <div class="pgroup-title" id="pg2">tmux</div>
           <label>
