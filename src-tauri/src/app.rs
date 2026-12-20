@@ -330,6 +330,19 @@ fn startup_prompt(screen: &str) -> bool {
     })
 }
 
+/// Tecla para contestar «sí» a un diálogo de arranque: el de confianza en la carpeta trae marcado
+/// «No, exit», así que con el cursor en una opción «No…» y un «Yes…» debajo toca bajar; si no,
+/// Intro.
+fn startup_key(screen: &str) -> &'static str {
+    let opts: Vec<&str> = screen.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let cur = opts.iter().position(|l| l.starts_with('❯'));
+    let label = |l: &str| l.trim_start_matches('❯').trim_start().trim_start_matches(|c: char| c.is_ascii_digit() || c == '.').trim_start().to_lowercase();
+    match cur {
+        Some(i) if label(opts[i]).starts_with("no") && opts[i + 1..].iter().any(|l| label(l).starts_with("yes")) => "Down",
+        _ => "Enter",
+    }
+}
+
 /// Modo de permisos según el pie de la TUI (`⏵⏵ auto mode on`, `⏸ plan mode on`…).
 fn detect_mode(screen: &str) -> Option<&'static str> {
     for line in screen.lines().rev().filter(|l| !l.trim().is_empty()).take(4) {
@@ -2545,8 +2558,9 @@ fn probe_ready(t: &Tmux, h: &Host) -> Result<(), String> {
             break;
         }
         if startup_prompt(&sc) {
-            t.send_keys(h, &["Enter"])?;
-            std::thread::sleep(Duration::from_millis(600));
+            let key = startup_key(&sc);
+            t.send_keys(h, &[key])?;
+            std::thread::sleep(Duration::from_millis(if key == "Enter" { 600 } else { 300 }));
         }
         if t0.elapsed() > Duration::from_secs(25) {
             return Err("Claude Code no terminó de arrancar para leer los modelos".into());
@@ -4532,6 +4546,12 @@ while True:
         let resumed = " ● Pulsa Enter to confirm · Esc to cancel en el diálogo.\n\n───────\n❯ \n───────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n";
         assert!(!super::startup_prompt(resumed));
         assert!(!super::startup_prompt(""));
+        // «No, exit» marcado: bajar hasta «Yes»; ya en «Yes» (o en un «Press Enter»), Intro.
+        assert_eq!(super::startup_key(trust), "Down");
+        let trust2 = " Trust this folder?\n /home/wzk/.cache/ccdesk/sonda\n ❯ No, exit\n   Yes, I trust this folder\n enter to confirm · esc to cancel\n";
+        assert_eq!(super::startup_key(trust2), "Down");
+        assert_eq!(super::startup_key(&trust2.replace("❯ No", "  No").replace("  Yes", "❯ Yes")), "Enter");
+        assert_eq!(super::startup_key(" Press Enter to continue…\n"), "Enter");
     }
 
     /// CCDESK_TEST_HISTORY=<cwd> cargo test history -- --nocapture
